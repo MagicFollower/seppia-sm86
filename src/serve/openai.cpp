@@ -42,6 +42,12 @@ struct ImagePart {
     const std::string* base64 = nullptr;
 };
 
+// Maps one unexpanded placeholder token to its span in the expanded prompt ids.
+struct ImageExpansion {
+    int raw_pos = 0;
+    int tokens = 0;
+};
+
 const std::string* string_at(const Json& object, const char* key) {
     const auto it = object.find(key);
     return it != object.end() && it->is_string() ? &it->get_ref<const std::string&>() : nullptr;
@@ -137,7 +143,8 @@ std::vector<ImagePart> collect_images(const Json& messages) {
 
 void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& options,
                    int32_t placeholder_id, std::vector<int32_t>& ids,
-                   std::vector<PromptImage>& images) {
+                   std::vector<PromptImage>& images,
+                   std::vector<ImageExpansion>* expansions = nullptr) {
     const auto placeholders = std::count(ids.begin(), ids.end(), placeholder_id);
     if (placeholders != static_cast<std::ptrdiff_t>(parts.size())) {
         throw BadRequest(
@@ -186,7 +193,8 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
     std::vector<int32_t> expanded;
     expanded.reserve(ids.size() + static_cast<std::size_t>(total_image_tokens));
     std::size_t next = 0;
-    for (const int32_t id : ids) {
+    for (std::size_t raw_pos = 0; raw_pos < ids.size(); ++raw_pos) {
+        const int32_t id = ids[raw_pos];
         if (id != placeholder_id) {
             expanded.push_back(id);
             continue;
@@ -197,6 +205,10 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
         entry.height_px = img.height_px;
         entry.width_px = img.width_px;
         const int count = img.tokens();
+        if (expansions != nullptr) {
+            expansions->push_back(
+                ImageExpansion{static_cast<int>(raw_pos), count});
+        }
         for (int k = 0; k < count; ++k) expanded.push_back(image::token_id(img.hash, k));
         entry.rgb = std::make_shared<const std::vector<uint8_t>>(std::move(img.rgb));
         images.push_back(std::move(entry));
@@ -637,10 +649,13 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     }
 
     text::RenderedPrompt rendered = fmt.render(*render_messages, tools_ref, chat_opts);
+    const std::vector<int32_t> rendered_raw_ids = rendered.ids;
+    std::vector<ImageExpansion> image_expansions;
     ChatRequest req;
     if (!image_parts.empty()) {
         const int32_t placeholder_id = fmt.image_placeholder_id();
-        expand_images(image_parts, image_options, placeholder_id, rendered.ids, req.images);
+        expand_images(image_parts, image_options, placeholder_id, rendered.ids, req.images,
+                      &image_expansions);
     }
 
     const int64_t room = static_cast<int64_t>(max_model_len) - static_cast<int64_t>(rendered.ids.size());
@@ -691,14 +706,23 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
         } catch (const text::ChatError&) {
             return;
         }
-        const int split_pos = static_cast<int>(prefix_r.ids.size()) - prefix_r.gen_prompt_tokens;
+        const int raw_split_pos =
+            static_cast<int>(prefix_r.ids.size()) - prefix_r.gen_prompt_tokens;
+        if (raw_split_pos <= 0 || raw_split_pos > static_cast<int>(rendered_raw_ids.size())) {
+            return;
+        }
+        int split_pos = raw_split_pos;
+        for (const ImageExpansion& expansion : image_expansions) {
+            if (expansion.raw_pos >= raw_split_pos) break;
+            split_pos += expansion.tokens - 1;
+        }
         if (split_pos <= prev_split || split_pos >= max_split_exclusive ||
             static_cast<std::size_t>(split_pos) > rendered.ids.size()) {
             return;
         }
         if (std::equal(prefix_r.ids.begin(),
-                       prefix_r.ids.begin() + static_cast<std::ptrdiff_t>(split_pos),
-                       rendered.ids.begin())) {
+                       prefix_r.ids.begin() + static_cast<std::ptrdiff_t>(raw_split_pos),
+                       rendered_raw_ids.begin())) {
             req.checkpoint_splits[static_cast<std::size_t>(req.checkpoint_split_count++)] =
                 split_pos;
             prev_split = split_pos;
