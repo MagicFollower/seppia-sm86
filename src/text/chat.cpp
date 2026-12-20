@@ -269,6 +269,23 @@ std::string_view three_tier_lhm_effort(const Json& effort, bool thinking) {
     return "high";
 }
 
+// Qwen3.8 templates accept xhigh / medium / low (default xhigh) and reject
+// high. Keep the OpenAI-style levels mapped onto those three tiers.
+std::string_view three_tier_xhigh_medium_low_effort(const Json& effort, bool thinking) {
+    if (!thinking) return "off";
+    if (effort.is_number()) {
+        const double v = effort.get<double>();
+        return v <= 0.0 ? "off" : v < 0.4 ? "low" : v < 0.8 ? "medium" : "xhigh";
+    }
+    if (!effort.is_string()) return "xhigh";
+    const std::string& level = effort.get_ref<const std::string&>();
+    if (level == "none") return "off";
+    if (level == "minimal" || level == "low") return "low";
+    if (level == "medium") return "medium";
+    if (level == "high" || level == "xhigh" || level == "max") return "xhigh";
+    return "xhigh";
+}
+
 std::vector<int32_t> encode_prompt(const detail::FormatData& fmt, const std::string& text) {
     detail::RenderCache& cache = *fmt.cache;
     std::deque<std::shared_ptr<const detail::RenderCache::Entry>> entries;
@@ -627,8 +644,9 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
     const ChatDialect& d = data_->dialect;
     const bool quant_effort = d.effort_policy == EffortPolicy::quantized_four_tier;
     const bool lhm_effort = d.effort_policy == EffortPolicy::three_tier_lhm;
+    const bool xml_effort = d.effort_policy == EffortPolicy::three_tier_xhigh_medium_low;
     const bool effort_off_alias =
-        quant_effort && options.reasoning_effort.is_string() &&
+        (quant_effort || xml_effort) && options.reasoning_effort.is_string() &&
         uni::py_lower(uni::py_strip(options.reasoning_effort.get_ref<const std::string&>())) ==
             "off";
     const Json effort =
@@ -685,7 +703,8 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
         context["eos_token"] = std::string(data_->tokenizer.token_bytes_view(*eos));
     }
     context["reasoning_effort"] =
-        (!quant_effort && !lhm_effort && !py::truthy(options.enable_thinking) && effort.is_null())
+        (!quant_effort && !lhm_effort && !xml_effort && !py::truthy(options.enable_thinking) &&
+         effort.is_null())
             ? Json("none")
             : effort;
 
@@ -703,6 +722,10 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
         context["reasoning_effort"] = std::string(tier_level);
     } else if (lhm_effort) {
         tier_level = three_tier_lhm_effort(effort, py::truthy(options.enable_thinking));
+        context["reasoning_effort"] = std::string(tier_level);
+    } else if (xml_effort) {
+        tier_level = three_tier_xhigh_medium_low_effort(effort, py::truthy(options.enable_thinking));
+        context["enable_thinking"] = tier_level != "off";
         context["reasoning_effort"] = std::string(tier_level);
     } else {
         context["enable_thinking"] = passthrough_thinking_on;
