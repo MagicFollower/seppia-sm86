@@ -21,9 +21,9 @@ namespace seppia::tier::disk {
 namespace {
 
 constexpr std::array<char, 4> k_magic = {'S', 'P', 'K', 'V'};
-constexpr uint32_t k_version = 4;
-constexpr std::size_t k_header_bytes = 112;
-static_assert(k_header_bytes == 112);
+constexpr uint32_t k_version = 5;
+constexpr std::size_t k_header_bytes = 120;
+static_assert(k_header_bytes == 120);
 constexpr std::size_t k_image_digest_bytes = 40;
 constexpr char k_warm_prefix_suffix[] = ".warm.kv";
 constexpr uint64_t k_max_tokens = uint64_t{1} << 22;
@@ -42,6 +42,7 @@ struct FileHeader {
     uint64_t payload_bytes = 0;
     uint64_t last_used_tick = 0;
     uint64_t tenant_ns = 0;
+    bool checkpoint = false;
 };
 
 template <class T>
@@ -79,6 +80,7 @@ std::array<std::byte, k_header_bytes> encode_header(const FileHeader& h) noexcep
     write_le<uint64_t>(buf.data() + 88, h.payload_bytes);
     write_le<uint64_t>(buf.data() + 96, h.last_used_tick);
     write_le<uint64_t>(buf.data() + 104, h.tenant_ns);
+    write_le<uint32_t>(buf.data() + 112, h.checkpoint ? 1u : 0u);
     return buf;
 }
 
@@ -106,6 +108,7 @@ std::optional<FileHeader> decode_header(std::span<const std::byte, k_header_byte
     h.payload_bytes = read_le<uint64_t>(buf.data() + 88);
     h.last_used_tick = read_le<uint64_t>(buf.data() + 96);
     h.tenant_ns = read_le<uint64_t>(buf.data() + 104);
+    h.checkpoint = read_le<uint32_t>(buf.data() + 112) != 0;
     return h;
 }
 
@@ -420,6 +423,7 @@ class DiskStore final : public Store {
         hdr.payload_bytes = static_cast<uint64_t>(blob.size());
         hdr.last_used_tick = tick;
         hdr.tenant_ns = entry.tenant_ns;
+        hdr.checkpoint = entry.checkpoint;
 
         const uint64_t payload_offset =
             k_header_bytes + entry.tokens.size() * sizeof(int32_t) +
@@ -650,6 +654,7 @@ class DiskStore final : public Store {
             Entry entry{};
             entry.warmed_prefix = os::path_utf8(p.filename()).ends_with(k_warm_prefix_suffix);
             entry.tenant_ns = hdr->tenant_ns;
+            entry.checkpoint = hdr->checkpoint;
             std::size_t off = 0;
             entry.tokens.resize(static_cast<std::size_t>(hdr->token_count));
             if (tok_bytes > 0) {
