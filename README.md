@@ -12,6 +12,8 @@ Seppia 的 **RTX 3080 20G（`sm_86`）+ 32G RAM** 特调仓库，基于上游 [s
 
 压缩包不包含模型权重、PLE、mmproj、DFlash2；校验值见各 Release 附带的 `SHA256SUMS.txt`。
 
+> 注：分支 HEAD `09003245` 的 MTP 自适应阈值改动尚未重新打包进 `sm86-v0.8.1-r1`；Release 压缩包内的 exe 对应 `ca4f7148`（固定阈值），从上表源码编译的 `build/v081-sm86/seppia.exe` 才包含新默认行为。
+
 ## 分支布局
 
 | 分支 | 基线 | 用途 |
@@ -106,16 +108,18 @@ v0.8.1 上游已合并我们此前在 v0.8.0 分支做的两个规划器补丁�
 |---|---|---:|---:|---:|
 | v0.8.1 无草稿 | 17/40 host，241/256 slots ×17，6.57 GiB VRAM / 7.36 GiB host | 119.6（8.36 ms） | 127.8（7.82 ms） | 7157 / 7786 / 7335 |
 | v0.8.1 DFlash2 k=7 | 16/40 host，223/256 slots ×16，5.69 GiB VRAM / 6.95 GiB host | 89.3（22.60 ms, 1.02） | 271.8（19.59 ms, 4.33） | 6901 / 7459 / 7178 |
-| v0.8.1 原生 MTP k=7 | 17/40 host，218/256 slots ×17，5.94 GiB VRAM / 7.36 GiB host | 114.5（16.92 ms, 0.94） | 246.0（20.01 ms, 3.92） | 6405 / 6981 / 6466 |
+| v0.8.1 原生 MTP k=7（固定阈值） | 17/40 host，218/256 slots ×17，5.94 GiB VRAM / 7.36 GiB host | 114.5（16.92 ms, 0.94） | 246.0（20.01 ms, 3.92） | 6405 / 6981 / 6466 |
+| v0.8.1 原生 MTP k=7 + 自适应阈值（分支 HEAD `09003245`，默认） | 16/40 host，215/256 slots ×16（kv-grow 后 203/256），5.50 GiB VRAM / 6.95 GiB host | **124.4**（15.71 ms, 0.95） | **250.2**（19.93 ms, 3.99） | —（本轮只复测 decode） |
 | v0.8.0 无草稿（历史基线） | 6/40 host，162/256 slots ×6，2.89 GiB host | 124.0（8.06 ms） | 128.6（7.78 ms） | 7943 / 8479 / 8256 |
 | v0.8.0 DFlash2 k=7（历史基线） | 9/40 host，165/256 slots ×9，4.11 GiB host | 102.8（17.15 ms, 0.75） | 248.4（18.57 ms, 3.61） | 7537 / 8055 / 7870 |
 | v0.8.0 原生 MTP k=7（历史基线） | 9/40 host，163/256 slots ×9，4.11 GiB host | 118.1（16.95 ms, 1.00） | 220.8（20.98 ms, 3.63） | 5409 / 6401 / 6069 |
 
-- v0.8.1 对 **DFlash2 代码** 提升到 271.8 tok/s（vs v0.8.0 248.4，+9.4%），**原生 MTP 代码** 提升到 246.0（+11.4%）；写作场景 DFlash2 回退到 89.3（v0.8.0 102.8，因每轮验证成本上升/接受率变化），无草稿与 prefill 比 v0.8.0 低约 3–9%（默认布局 host 层从 6–9 增至 16–17）。
-- 显存紧时 v0.8.1 仍会 `clamped prefill_chunk 4096 -> 2048`；`--vram-reserve 256mb` 仍会导致 8K/16K/32K prefill 退化到 1.4k/1.1k/0.85k，**不要用**；`--vram-reserve 384mb` 在 MTP 下代码 252.9 tok/s（+2.8%），但 VRAM 峰值 19.91 GiB、pinned host 7.76 GiB，作为可选激进配置。
+- v0.8.1 对 **DFlash2 代码** 提升到 271.8 tok/s（vs v0.8.0 248.4，+9.4%），原生 MTP 固定阈值下代码 246.0（+11.4%）；写作场景 DFlash2 回退到 89.3（v0.8.0 102.8，因每轮验证成本上升/接受率变化），无草稿与 prefill 比 v0.8.0 低约 3–9%（默认布局 host 层从 6–9 增至 16–17）。
+- **分支 HEAD `09003245`（未进 `sm86-v0.8.1-r1` 压缩包）新增 MTP 自适应置信度阈值（默认开启）**：按上一轮 `accepted / proposed` 的 EWMA 动态收紧 `tau_`（上限 0.9，只收紧不放宽）；同二进制 A/B 写作 `114.8 → 124.4 tok/s`（+8.4%）、代码 `248.3 → 250.2 tok/s`（+0.8%）。`SEPPIA_MTP_ADAPT_TAU=0` 回退固定阈值，`SEPPIA_MTP_ADAPT_TARGET`（默认 0.55）与 `SEPPIA_MTP_ADAPT_GAIN`（默认 0.6）可调。
+- 显存紧时 v0.8.1 仍会 `clamped prefill_chunk 4096 -> 2048`；`--vram-reserve 256mb` 仍会导致 8K/16K/32K prefill 退化到 1.4k/1.1k/0.85k，**不要用**；`--vram-reserve 384mb` 在旧固定阈值 MTP 下代码 252.9 tok/s（+2.8%），但 VRAM 峰值 19.91 GiB、pinned host 7.76 GiB，作为可选激进配置。
 - 主机内存：v0.8.1 默认 Argus 实测 decode 期间 `memUsed` 约 19.0–20.0 GiB（v0.8.0 约 17.2–17.8 GiB），仍低于 32G；更省内存可加 `--moe-host-budget 4G`（9/40 host 层、4.11 GiB pinned host，吞吐约再低 3%）。
-- 原生 MTP 的每轮固定开销（`run_adaptive_tail` 逐 step D2H 同步、串行 draft 链）在 v0.8.1 上游仍未优化；DFlash2 / MTP 的 greedy 投机解码与 plain decode 不是逐 token bit-identical。
-- Argus 实测（v0.8.1 r512 decode）：无草稿整卡 86.0–90.3%、进程 79.2–88.1%；DFlash2 整卡 62.4–78.3%、进程 58.9–71.3%；MTP 整卡 72.7–75.8%、进程 66.6–73.6%；显存峰值 19.6–19.7 GiB。完整明细见 `docs/seppia_v081_sm86_migration_20261220.md`。
+- 原生 MTP 在 v0.8.1 上游仍是固定 `tau`；本分支只改了自适应阈值，`run_adaptive_tail` 的逐 step D2H 同步、页锁主机专家 PCIe 搬运和串行 draft 链未改，仍是后续优化空间。DFlash2 / MTP 的 greedy 投机解码与 plain decode 不是逐 token bit-identical。
+- Argus 实测：无草稿整卡 86.0–90.3%、进程 79.2–88.1%；DFlash2 整卡 62.4–78.3%、进程 58.9–71.3%；旧固定阈值 MTP 整卡 72.7–75.8%、进程 66.6–73.6%；**自适应阈值 MTP** 写作整卡 73.6%/进程 68.9%，代码整卡 77.0%/进程 74.7%，显存均值约 19.3 GiB。完整明细见 `docs/seppia_v081_sm86_migration_20261220.md` 与 `docs/seppia_v081_runtime_bottleneck_20261220.md`。
 
 ### `dense` — Qwen3.8-27B dense（RTX 3080 20G）
 
@@ -148,7 +152,7 @@ bin\seppia.exe serve <IQ4_XS.gguf> ^
   --vram-reserve 512mb --port 8100
 ```
 
-原生 MTP：把 drafter 参数换成 `--drafter mtp --draft-tokens 7`，`--quant kv=seal4,vision=int8`。无草稿：`--drafter none` + `--quant kv=seal4,vision=int8`。
+原生 MTP：把 drafter 参数换成 `--drafter mtp --draft-tokens 7`，`--quant kv=seal4,vision=int8`。自适应阈值默认开启，`SEPPIA_MTP_ADAPT_TAU=0` 可关闭。无草稿：`--drafter none` + `--quant kv=seal4,vision=int8`。
 
 ### `dense`：Qwen3.8-27B dense
 
