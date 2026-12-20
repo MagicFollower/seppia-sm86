@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -64,6 +65,15 @@ MtpDrafter::MtpDrafter(Qwen4Runtime& rt, const draft::Settings& settings, int ma
       max_steps_(resolve_mtp_steps(settings, tau_)),
       vocab_override_(resolve_mtp_vocab_override(rt.model_.vocab_size)),
       graphs_enabled_(rt.graphs_enabled_) {
+    base_tau_ = tau_;
+    adapt_tau_ = env::integer_or("SEPPIA_MTP_ADAPT_TAU", 1) != 0;
+    if (const char* e = std::getenv("SEPPIA_MTP_ADAPT_TARGET")) {
+        adapt_target_ = static_cast<float>(std::atof(e));
+    }
+    if (const char* e = std::getenv("SEPPIA_MTP_ADAPT_GAIN")) {
+        adapt_gain_ = static_cast<float>(std::atof(e));
+    }
+    adapt_ewma_ = adapt_target_;
     slot_states_.resize(1);
     weights_ = load_mtp_weights(rt_.cfg_, rt_.model_, rt_.stream_.get());
     uint64_t fp = math::fnv1a64("seppia.qwen4.mtp.v1");
@@ -394,6 +404,19 @@ void MtpDrafter::reset(Stream) {
     obs_gt_t0_ = 0;
     obs_gt_t1_ = 0;
     obs_gt_t2_ = 0;
+    tau_ = base_tau_;
+    adapt_ewma_ = adapt_target_;
+    last_proposed_ = 0;
+}
+
+void MtpDrafter::observe_acceptance(int accepted) noexcept {
+    if (!adapt_tau_ || base_tau_ <= 0.0f || last_proposed_ <= 0) return;
+    const float ratio = std::clamp(
+        static_cast<float>(accepted) / static_cast<float>(last_proposed_), 0.0f, 1.0f);
+    adapt_ewma_ += 0.15f * (ratio - adapt_ewma_);
+    const float want =
+        base_tau_ + adapt_gain_ * std::max(0.0f, adapt_target_ - adapt_ewma_);
+    tau_ = std::clamp(want, base_tau_, 0.9f);
 }
 
 void MtpDrafter::observe_tokens(std::span<const int32_t> tokens) noexcept {
@@ -429,6 +452,7 @@ draft::Proposal MtpDrafter::override_proposal(std::span<const int32_t> tokens, S
                                    static_cast<std::size_t>(n) * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream)));
     }
+    last_proposed_ = n;
     return make_greedy_proposal(dev_override_tokens_, n);
 }
 
@@ -437,7 +461,10 @@ draft::Proposal MtpDrafter::append_suffix_slots(int existing_count,
                                                 bool stochastic, Stream stream) {
     const int start = std::clamp(existing_count, 0, k_max_mtp_steps);
     const int add = std::min(static_cast<int>(suffix_tokens.size()), k_max_mtp_steps - start);
-    if (add <= 0) return make_proposal(start, stochastic, active_draft_vocab());
+    if (add <= 0) {
+        last_proposed_ = start;
+        return make_proposal(start, stochastic, active_draft_vocab());
+    }
 
     auto s = static_cast<cudaStream_t>(stream);
     std::memcpy(host_override_stage_, suffix_tokens.data(),
@@ -462,6 +489,7 @@ draft::Proposal MtpDrafter::append_suffix_slots(int existing_count,
         CUDA_CHECK(cudaMemcpyAsync(dev_sparse_probs_ + off, host_sparse_probs_stage_,
                                    elems * sizeof(float), cudaMemcpyHostToDevice, s));
     }
+    last_proposed_ = start + add;
     return make_proposal(start + add, stochastic, active_draft_vocab());
 }
 

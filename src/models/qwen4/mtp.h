@@ -238,6 +238,7 @@ class MtpDrafter final : public draft::Drafter {
                     nn::Tensor<const __nv_bfloat16> first_hc_in, int draft_vocab,
                     bool stochastic) const;
     draft::Proposal make_proposal(int produced, bool stochastic, int draft_vocab) const noexcept;
+    void observe_acceptance(int accepted) noexcept;
     draft::Proposal run_chain(int32_t anchor_token, int abs_pos0,
                               nn::Tensor<const __nv_bfloat16> first_hc_in, float temperature,
                               uint64_t seed, Stream stream);
@@ -255,6 +256,12 @@ class MtpDrafter final : public draft::Drafter {
     std::unique_ptr<MtpWeights> weights_;
     kv::Format kv_fmt_ = kv::Format::fp8;
     float tau_ = 0.0f;
+    float base_tau_ = 0.0f;
+    float adapt_target_ = 0.55f;
+    float adapt_gain_ = 0.6f;
+    float adapt_ewma_ = 0.55f;
+    bool adapt_tau_ = false;
+    int last_proposed_ = 0;
     int max_ctx_tokens_ = 0;
     int max_steps_ = k_default_mtp_steps;
     int vocab_override_ = 0;

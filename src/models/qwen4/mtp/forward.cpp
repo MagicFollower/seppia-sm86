@@ -594,6 +594,7 @@ draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float t
     observe_tokens(anchor_arr);
     const int abs_pos0 = token_pos - 1;
     if (abs_pos0 < 0 || slot0_pending_hc_pos() != abs_pos0) {
+        last_proposed_ = 0;
         return make_greedy_proposal(dev_draft_tokens_, 0);
     }
     if (!slot0_window().contains(abs_pos0)) {
@@ -607,7 +608,10 @@ draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float t
 
     if (!rt_.weights_->embed_on_host && graphs_enabled_) {
         const int steps = std::min(max_steps_, slot0_window().remaining_from(abs_pos0));
-        if (steps <= 0) return make_greedy_proposal(dev_draft_tokens_, 0);
+        if (steps <= 0) {
+            last_proposed_ = 0;
+            return make_greedy_proposal(dev_draft_tokens_, 0);
+        }
         const int draft_vocab = active_draft_vocab();
         auto s = static_cast<cudaStream_t>(stream);
         stage_step_inputs(anchor_token, {}, abs_pos0, abs_pos0, steps, temperature, seed, stream);
@@ -623,10 +627,13 @@ draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float t
         const int produced =
             adaptive ? run_adaptive_tail(steps, draft_vocab, stochastic, 1.0f, false, stream)
                      : steps;
+        last_proposed_ = produced;
         return make_proposal(produced, stochastic, draft_vocab);
     }
 
-    return run_chain(anchor_token, abs_pos0, pending_hc, temperature, seed, stream);
+    draft::Proposal plain = run_chain(anchor_token, abs_pos0, pending_hc, temperature, seed, stream);
+    last_proposed_ = plain.max_tokens;
+    return plain;
 }
 
 draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, const int32_t*,
@@ -636,6 +643,7 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
                  "qwen4::mtp::advance: missing verified tokens or taps");
     observe_tokens(verified_tokens);
     const int accepted = static_cast<int>(verified_tokens.size()) - 1;
+    observe_acceptance(accepted);
     const int abs_pos0 = first_verified_pos - 1;
     const int chain_pos0 = abs_pos0 + accepted;
     int commit_acc = accepted;
@@ -660,6 +668,7 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
                 commit_verified_kv(verified_tokens.subspan(0, static_cast<std::size_t>(commit_acc)),
                                    verified_taps_bf16_dev, abs_pos0, stream);
             }
+            last_proposed_ = 0;
             return make_greedy_proposal(dev_draft_tokens_, 0);
         }
         const int draft_vocab = active_draft_vocab();
@@ -684,6 +693,7 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
         const int produced =
             adaptive ? run_adaptive_tail(steps, draft_vocab, stochastic, 1.0f, false, stream)
                      : steps;
+        last_proposed_ = produced;
         return make_proposal(produced, stochastic, draft_vocab);
     }
 
@@ -694,8 +704,10 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
                               hc_rows, abs_pos0, stream);
         }
     }
-    return run_chain(verified_tokens[static_cast<std::size_t>(accepted)], chain_pos0, anchor_hc,
-                     temperature, seed, stream);
+    draft::Proposal plain = run_chain(verified_tokens[static_cast<std::size_t>(accepted)], chain_pos0,
+                                      anchor_hc, temperature, seed, stream);
+    last_proposed_ = plain.max_tokens;
+    return plain;
 }
 
 int MtpDrafter::run_adaptive_tail(int steps, int draft_vocab, bool stochastic, float initial_conf,
@@ -797,6 +809,7 @@ int32_t MtpDrafter::propose_d1(int32_t anchor_token, int token_pos, float temper
                      slot0_window().contains(abs_pos0),
                  "qwen4::mtp::propose_d1: invalid pending state");
     const int steps = std::min(max_steps_, slot0_window().remaining_from(abs_pos0));
+    last_proposed_ = 1;
     return run_d1_step(anchor_token, {}, abs_pos0, abs_pos0, steps, {dev_pending_hc_, 1, hc_dim()},
                        nullptr, MtpGraphMode::propose_d1, nullptr, temperature, seed, out_conf,
                        stream);
@@ -809,6 +822,7 @@ int32_t MtpDrafter::advance_d1(std::span<const int32_t> verified_tokens,
                  "qwen4::mtp::advance_d1: missing verified tokens or taps");
     observe_tokens(verified_tokens);
     const int accepted = static_cast<int>(verified_tokens.size()) - 1;
+    observe_acceptance(accepted);
     const int abs_pos0 = first_verified_pos - 1;
     const int chain_pos0 = abs_pos0 + accepted;
     SEPPIA_CHECK(slot0_window().contains(chain_pos0),
@@ -820,6 +834,7 @@ int32_t MtpDrafter::advance_d1(std::span<const int32_t> verified_tokens,
     const auto* hc_rows = reinterpret_cast<const __nv_bfloat16*>(verified_taps_bf16_dev);
     const nn::Tensor<const __nv_bfloat16> anchor_hc{
         hc_rows + static_cast<std::size_t>(accepted) * static_cast<std::size_t>(hd), 1, hd};
+    last_proposed_ = 1;
     return run_d1_step(verified_tokens[static_cast<std::size_t>(accepted)],
                        verified_tokens.subspan(0, static_cast<std::size_t>(commit_acc)),
                        commit_acc > 0 ? abs_pos0 : chain_pos0, chain_pos0, steps, anchor_hc,
@@ -830,9 +845,15 @@ int32_t MtpDrafter::advance_d1(std::span<const int32_t> verified_tokens,
 draft::Proposal MtpDrafter::continue_after_d1(int abs_pos0, bool stochastic, float initial_conf,
                                               Stream stream) {
     const int rem = slot0_window().remaining_from(abs_pos0);
-    if (rem <= 0) return make_greedy_proposal(dev_draft_tokens_, 0);
+    if (rem <= 0) {
+        last_proposed_ = 0;
+        return make_greedy_proposal(dev_draft_tokens_, 0);
+    }
     const int steps = std::min(max_steps_, rem);
-    if (steps <= 0) return make_greedy_proposal(dev_draft_tokens_, 0);
+    if (steps <= 0) {
+        last_proposed_ = 0;
+        return make_greedy_proposal(dev_draft_tokens_, 0);
+    }
 
     const int draft_vocab = active_draft_vocab();
     int produced = 1;
@@ -894,6 +915,7 @@ draft::Proposal MtpDrafter::continue_after_d1(int abs_pos0, bool stochastic, flo
         }
     }
 
+    last_proposed_ = produced;
     return make_proposal(produced, stochastic, draft_vocab);
 }
 
