@@ -38,6 +38,7 @@ Seppia 的 **RTX 3080 20G（`sm_86`）+ 32G RAM** 特调仓库，基于上游 [s
 - 文本 + 多模态：外置 `mmproj-BF16.gguf`；`--no-vision` 走纯文本。
 - KV：`bf16 / fp8 / seal4 / seal42 / seal3 / seal2`；`--embed-host on` 把词嵌放到主机锁页内存，Q4_K_M 省约 684 MiB 专用显存、速度损失约 0.2%。
 - 投机解码（仅 greedy）：`none`、内置原生 MTP、外部 DFlash2（int4）、`MTP+suffix`、`DFlash2+suffix`。suffix 宽轮最多 128 行；`SEPPIA_MTP_SUFFIX=0` / `SEPPIA_DFLASH2_SUFFIX=0` 可分别关闭。
+- 原生 MTP 逐 token 置信度早停：对齐上游 Qwen4 的 top-8 峰值概率累乘策略，默认 `tau=0.65`（短名单生效时），低于阈值即停止扩展草稿链但至少保留 1 个草稿；`QWEN38_MTP_CONF` 可调阈值（`0` 关闭），`QWEN38_MTP_CONF_ADAPT=1` 可启用上游式 EWMA 自适应阈值。
 - 加载阶段优化：DFlash2 / 无草稿模式跳过 Q4_K_M 内嵌的 `blk.64` MTP 权重（约 430 MiB）；`--drafter none` 不预留 MTP KV。
 - 主机 RAM 多前缀快照：按前缀 hash 保存 KV/GDN/conv 状态，命中时异步恢复；支持 `checkpoint_splits`、图像 digest 校验和 `cache_isolation=off`（ZDR 不复用前缀）。
 - 磁盘 L3 KV + `warmup`：`--kv-disk DIR` 持久化前缀快照，serve 可直接恢复。
@@ -52,6 +53,7 @@ Seppia 的 **RTX 3080 20G（`sm_86`）+ 32G RAM** 特调仓库，基于上游 [s
 - DFlash2 codebook 覆盖：`SEPPIA_DFLASH2_CODEBOOK_QUANT=int4|int8|bf16`。
 - 宽轮 GDN 回放修复：按来源（窄轮/宽轮）分别从设备/主机 stash 提交已接受行，避免宽轮 accepted ≤8 时误用旧窄轮设备暂存。
 - Windows CPU 测试修复：无 symlink 权限时回退复制覆盖；`tier_disk` 损坏校验偏移更新到 token 数据区。
+- 长上下文显存优化：单 token decode arena 64→32 MiB；`--ctx >= 49152` 且未显式设置 `SEPPIA_DFLASH2_HOST_CODEBOOKS` 时，DFlash2 62.5 MiB selector codebooks 自动放主机锁页内存；宽前缀 logits 缓冲 32→8 行。Q4_K_M + seal4 + DFlash2 现可开满 64K（chunk 512）。
 
 ## 适配的模型架构
 
@@ -80,7 +82,7 @@ Seppia 的 **RTX 3080 20G（`sm_86`）+ 32G RAM** 特调仓库，基于上游 [s
 | KV cache | `bf16 / fp8 / seal4 / seal42 / seal3 / seal2` | 别名：`int8`/`k8v4`→`fp8`，`int4`/`fp4`/`tq4`→`seal4`，`tq3`→`seal3` |
 | 投机解码 | 原生 MTP（1–7 tokens）或外部 DFlash2（int4），各自可叠加 suffix | 仅 greedy；`--drafter none` 关闭全部投机 |
 | 权重排布 | 默认 raw row-major；`QWEN38_S8TC=1` 启用 `s8tc_16x32` repack | repack 额外占约 4 GiB，20G 卡需注意余量 |
-| 上下文建议 | 代码/短上下文：`ctx 4096 + DFlash2 + chunk 1024`；长上下文：`ctx 32768 + MTP + chunk 2048` | Q4_K_M + seal4 + MTP 可开 32K；64K 建议 `kv=seal3`（历史探针见 `docs/qwen38_q4km_code_bench_20261220.md`） |
+| 上下文建议 | 代码/短上下文：`ctx 4096 + DFlash2 + chunk 1024`；长上下文 MTP：`ctx 32768 + MTP + chunk 2048`；长上下文 DFlash2：`ctx 65536 + DFlash2 + chunk 512` | Q4_K_M + seal4：MTP 实测 32K；DFlash2 实测 64K（需 `--embed-host on`，长上下文自动 host codebooks；52K token 提示词预填充正常） |
 
 ## 测试速度
 
@@ -100,6 +102,8 @@ Seppia 的 **RTX 3080 20G（`sm_86`）+ 32G RAM** 特调仓库，基于上游 [s
 - 同口径历史单次结果：MTP k=7 `ctx=4096` 约 61.2 tok/s / 3.25 tok/verify；DFlash2 k=7 `ctx=4096, chunk=1024` + suffix 修复后单次 **83.7 tok/s / 4.29 tok/verify**（合并前同口径 83.0 / 4.41；合并刚完成时单次跑出 94.9 / 5.06，属于单次波动）；无草稿约 37.9 tok/s。
   - DFlash2 该次资源实测：Argus 整进程 GPU 均值 53.76%、显存峰值 18,735 MiB、CPU 均值 8.59%、主机内存峰值 12.52 GiB；nvidia-smi 解码窗口 GPU 均值 66.05%、功耗 172.7 W、温度 32.4°C、显存峰值 18,725 MiB；WMI 共享显存峰值 1,969 MiB。
 - 正确性：4 个 prompt（Python、JSON、重复文本、LRU 代码）在无草稿、MTP+suffix、DFlash2+suffix 三模式下生成的 `token_ids` 全部逐位一致。
+- v0.8.2 P2 MTP 置信度早停 A/B（同口径，交替 3 组）：关闭 `64.8 / 64.7 / 64.7`（均值 **64.73** tok/s，3.50 tok/verify）；默认 `tau=0.65` `68.5 / 68.5 / 68.5`（均值 **68.50** tok/s，+5.8%，3.36 tok/verify）。开启时 nvidia 显存峰值 18,297 MiB、功耗均值 210.1 W、Argus CPU 均值 8.31%、主机内存峰值 12.73 GiB。
+- v0.8.2 P2 DFlash2 64K：`ctx=65536, chunk=512, kv=seal4, --embed-host on` 启动通过；实际 59,796 token 长提示词预填充 108.0 s（553.6 tok/s），nvidia 显存峰值 19,583 MiB、共享显存峰值 2,028 MiB、GPU 均值 96.13%、功耗 228.7 W、Argus CPU 3.42%、主机内存峰值 12.77 GiB。4K DFlash2 回归 83.3 tok/s / 4.29 tok/verify（此前 83.7 / 4.29，无回退）。详见 `docs/qwen38_v082_p2_validation_20261221.md`。
 - 资源明细：A/B 原始日志/JSON 位于 `seppia-sm86/build/v081-sm86/p1-ab-mtp-*.{log,json,res.json}`；显存峰值约 18.3 GiB，主机内存峰值约 13.7–13.8 GiB，32G 内存有充足余量。
 - 词嵌主机内存 A/B：`--embed-host on` 相比 off 专用显存下降约 684 MiB，MTP/DFlash2 decode 约 -0.2%，4K prefill 约 -1.0%（详见 `docs/qwen38_q4km_code_bench_20261220.md`）。
 

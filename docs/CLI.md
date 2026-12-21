@@ -506,7 +506,11 @@ All CLI flags take precedence over environment variables. Engine environment var
 | `SEPPIA_MIN_CONFIDENCE` | `--min-confidence` | `0.8` | Minimum draft token probability threshold in `[0, 1]` |
 | `SEPPIA_DRAFT_TOKENS` | `--draft-tokens` | `7` | Maximum speculative draft tokens per round in `[1, 16]` |
 | `SEPPIA_DFLASH2_VOCAB` | — | `0` (auto) | Integer override for `DFlash2` draft unembedding vocabulary rows (clamped to `[selector_top_k, valid_vocab]`) |
-| `SEPPIA_DFLASH2_HOST_CODEBOOKS` | — | `1` (on) | Boolean; place `DFlash2` selector codebooks in pinned host RAM via zero-copy UVA (`1` = host RAM with automatic VRAM fallback, `0` = VRAM) |
+| `SEPPIA_DFLASH2_HOST_CODEBOOKS` | — | `1` (on) | Boolean (or `auto` to clear explicit override); place `DFlash2` selector codebooks in pinned host RAM via zero-copy UVA (`1` = host RAM with automatic VRAM fallback, `0` = VRAM). Qwen3.8 auto-selects host codebooks when requested `--ctx >= 49152` unless this variable was set explicitly |
+| `QWEN38_MTP_CONF` | — | `0.65` | Float `tau` in `[0,1]` for Qwen3.8 native MTP per-token cumulative confidence cutoff (top-8 distinct shortlist logits); `0` disables. Only active while the MTP draft shortlist is enabled |
+| `QWEN38_MTP_CONF_ADAPT` | — | `0` (off) | Integer (`0`/`1`); enable upstream-style EWMA adaptive tau for Qwen3.8 MTP (`tau = clamp(base + gain * max(0, target - acceptance_ewma), base, 0.9)`) |
+| `QWEN38_MTP_CONF_TARGET` | — | `0.55` | Float acceptance-ratio target for `QWEN38_MTP_CONF_ADAPT` |
+| `QWEN38_MTP_CONF_GAIN` | — | `0.6` | Float gain for `QWEN38_MTP_CONF_ADAPT` |
 | `SEPPIA_MTP_TAU` | `--min-confidence` | `0.65` | Float fallback confidence cutoff for Qwen4 Native MTP when `--min-confidence` / `SEPPIA_MIN_CONFIDENCE` is not explicitly set |
 | `SEPPIA_MTP_STEPS` | `--draft-tokens` | `6` *(when `tau > 0`)* / `2` | Integer fallback draft step count for Qwen4 Native MTP when `--draft-tokens` / `SEPPIA_DRAFT_TOKENS` is not explicitly set |
 | `SEPPIA_MTP_VOCAB` | — | `0` (auto) | Integer override for Qwen4 MTP vocabulary shortlist size |
