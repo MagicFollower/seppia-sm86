@@ -1,145 +1,136 @@
 # seppia-sm86
 
-Seppia 的 **RTX 3080 20G（`sm_86`）+ 32G RAM** 特调仓库，基于上游 [sfumato-ai/seppia](https://github.com/sfumato-ai/seppia)。本仓库不是上游 README 的副本，主要记录本 fork 相对上游的改动、适配的模型架构、量化挡位和实测速度。
+Seppia 的 **RTX 3080 20G（`sm_86`）+ 32G RAM** 特调仓库，基于上游 [sfumato-ai/seppia](https://github.com/sfumato-ai/seppia)。当前 `sm86` 是唯一主线（上游 `v0.8.2` + Qwen3.8 dense 定制），同时支持 **Qwen4-35B-A3B MoE** 与 **Qwen3.8-27B dense**；`dense` 分支已冻结为历史参考。
 
 预编译包见 [Releases](https://github.com/snenging/seppia-sm86/releases)：
 
-| Release | 分支 / 提交 | 版本 | 资产 |
+| Release | 分支 / 提交 | 版本 | 说明 |
 |---|---|---|---|
-| `sm86-v0.8.1-r1`（Latest） | `sm86` @ tag `sm86-v0.8.1-r1` | `seppia v0.8.1` | Windows x64 zip（`seppia.exe` + `cublasLt64_13.dll` + `cudart64_13.dll` + 许可/声明/README） |
-| [`sm86-v0.8.0-r1`](https://github.com/snenging/seppia-sm86/releases/tag/sm86-v0.8.0-r1) | `sm86` @ `5f72b519` | `seppia v0.8.0` | 同上（历史版本） |
-| [`dense-v0.8.0`](https://github.com/snenging/seppia-sm86/releases/tag/dense-v0.8.0) | `dense` @ `b30ded38` | Qwen3.8 dense 0.8 | 同上 |
+| `sm86-v0.8.1-r1`（Latest） | `sm86` @ tag `sm86-v0.8.1-r1` | `seppia v0.8.1` | 历史正式包；Windows x64 zip（`seppia.exe` + CUDA 运行库 + 许可/README） |
+| [`sm86-v0.8.0-r1`](https://github.com/snenging/seppia-sm86/releases/tag/sm86-v0.8.0-r1) | `sm86` @ `5f72b519` | `seppia v0.8.0` | 历史版本 |
+| [`dense-v0.8.0`](https://github.com/snenging/seppia-sm86/releases/tag/dense-v0.8.0) | `dense` @ `b30ded38` | Qwen3.8 dense 0.8 | 历史版本 |
 
-压缩包不包含模型权重、PLE、mmproj、DFlash2；校验值见各 Release 附带的 `SHA256SUMS.txt`。
-
-> 注：分支 HEAD `09003245` 的 MTP 自适应阈值改动尚未重新打包进 `sm86-v0.8.1-r1`；Release 压缩包内的 exe 对应 `ca4f7148`（固定阈值），从上表源码编译的 `build/v081-sm86/seppia.exe` 才包含新默认行为。
+压缩包不包含模型权重、PLE、mmproj、DFlash2；校验值见各 Release 附带的 `SHA256SUMS.txt`。当前 `sm86` 工作区已升级到上游 `v0.8.2`（`dc0c076`）并合入 Qwen3.8，尚未重新打包为 Release。
 
 ## 分支布局
 
 | 分支 | 基线 | 用途 |
 |---|---|---|
-| `main` | 上游 `a227a676`（`v0.8.1` tag `ea46446f` + 3 个文档提交） | 纯上游镜像，不放本地提交 |
-| `sm86`（默认） | 上游 `v0.8.1` + 1 个提交 | Qwen4-35B-A3B MoE + RTX 3080 20G sm86 特调主线 |
-| `dense` | 上游 v0.7 线 + Qwen3.8 适配 | Qwen3.8-27B dense 独立产品线 |
+| `main` | 纯上游镜像 | 不落本地提交 |
+| `sm86`（默认，唯一主线） | 上游 `v0.8.2` + Qwen3.8 dense 适配 | Qwen4-35B-A3B MoE + Qwen3.8-27B dense + RTX 3080 20G sm86 特调 |
+| `dense` | 历史冻结 | 仅作 Qwen3.8 早期参考，不再合入或维护 |
 
-`dense` 不并入 `sm86`：上游 v0.8 的 `src/models/qwen35` 是 Qwen3.5/3.6 MoE（GGUF arch `qwen35`），而 Qwen3.8-27B dense 的 GGUF arch 名同样是 `qwen35`，直接合入会与 `qwen38` probe 冲突；两条线保持独立，未来需要时另开移植分支。上游 `v0.8.1` 没有改动 `src/models/qwen38`。
-
----
+`sm86` 中 Qwen3.8 专属代码隔离在 `src/models/qwen38/`；共享内核/规划器改动必须同时回归 Qwen3.8 与 Qwen4，吞吐波动控制在 ±3% 内。
 
 ## 对上游做的改动
 
-### `sm86` 分支：v0.8.1 + 1 个 sm86 补丁提交
+### 上游 v0.8.2（`dc0c076`）合入内容
 
-v0.8.1 上游已合并我们此前在 v0.8.0 分支做的两个规划器补丁：
+- 统一弹性 VMM / 显存规划、混合批公平性、kv-grow admission。
+- 通用 ConsensusSuffix、更宽的 Tree-DFlash2、自适应 MTP、自动投机预算。
+- DFlash2 per-layer KV ring / no-RoPE layer 支持、GGUF DFlash2 loader。
+- dense S8TC 分块重打包、QSV/量化内核修复、serve/tokenizer/parser 增强。
+- 版本号升至 `v0.8.2`。
 
-- `981a63f6`（#417）加入 20 GB 显存 + 32 GB Windows 内存 host-budget 层打包、`fetch_scratch_slots=0`、persistent LRU `min_live_slots` 下限、`elastic_full`、DFlash2 `lm_head` 分块，并关闭了我们之前报的 #390；`test_host_budget_layer_packing_20g_win_32g_ram` 直接覆盖 20G/32G Windows 场景。
-- `08cd4f2c`（#349）修复 sparse prefill 非确定性（SealKV）。
-- `08b170af`（#397）、`42c6b00a`（#379）、`f0aaf5fb`（#418）带来 Qwen4 动态 4K prefill chunk、sm_86 INT8 HC cache/128-reg sparse i8tc、QSA INT8-TC prefill、PLE tree verify 等改进。
+### Qwen3.8-27B dense 集成能力（`sm86`）
 
-因此 v0.8.1 分支不再重贴旧的 `a3f10b72`（hybrid MoE spill 规划器）和 `5f72b519`（fetch-scratch LRU 合并）；只保留一个移植提交：
+- GGUF 权重加载：`bf16 / f16 / f32`、`q4_k / q5_k / q6_k / iq4_xs / iq3_s / iq2_xxs / iq2_xs / iq2_s / q2_0`；不支持 raw `q8_0`、HF safetensors、EXL3。
+- 文本 + 多模态：外置 `mmproj-BF16.gguf`；`--no-vision` 走纯文本。
+- KV：`bf16 / fp8 / seal4 / seal42 / seal3 / seal2`；`--embed-host on` 把词嵌放到主机锁页内存，Q4_K_M 省约 684 MiB 专用显存、速度损失约 0.2%。
+- 投机解码（仅 greedy）：`none`、内置原生 MTP、外部 DFlash2（int4）、`MTP+suffix`、`DFlash2+suffix`。suffix 宽轮最多 128 行；`SEPPIA_MTP_SUFFIX=0` / `SEPPIA_DFLASH2_SUFFIX=0` 可分别关闭。
+- 加载阶段优化：DFlash2 / 无草稿模式跳过 Q4_K_M 内嵌的 `blk.64` MTP 权重（约 430 MiB）；`--drafter none` 不预留 MTP KV。
+- 主机 RAM 多前缀快照：按前缀 hash 保存 KV/GDN/conv 状态，命中时异步恢复；支持 `checkpoint_splits`、图像 digest 校验和 `cache_isolation=off`（ZDR 不复用前缀）。
+- 磁盘 L3 KV + `warmup`：`--kv-disk DIR` 持久化前缀快照，serve 可直接恢复。
+- 结构化约束：JSON schema / grammar bitmask 接入采样；开启约束时自动关闭投机解码。
+- Qwen3.8 已遵守 `--vram-reserve`（默认 512 MiB；DFlash2 草稿路径最低仍保留 1100 MiB 语义）。
+- 静态 folded LoRA：`--lora PATH[:SCALE]` 加载期折叠，支持 HF/PEFT 与 GGUF 键名映射；**不支持动态 LoRA**（构造器明确拒绝 `LoraMode::dynamic`）。
+- 限制：单槽单请求；不支持 `sleep_to_ram`；不支持独立 suffix / dspark / MTP+DFlash2 同时工作；DFlash2 仅支持外部 BF16/int4 权重目录，不接受 GGUF 草稿。
 
-| 改动 | 内容 | 关键点 |
-|---|---|---|
-| PLE-direct CUDA Graph | 非 UVA 的 `--ple-io direct` 下，Qwen4 batch / spec decode 仍允许捕获和 replay CUDA Graph | 上游 #418 只给 PLE tree verify 加了 copy stream；普通 batch/spec 图门控仍是 `!has_ple || use_uva_ple`，本地补丁仍需要 |
-| DFlash2 codebook 覆盖 | 新增 `SEPPIA_DFLASH2_CODEBOOK_QUANT=int4\|int8\|bf16`，写入 `Settings::codebook_format` 并适配 `src/models/common/dflash2/load.cpp` 新路径 | 上游 v0.8.1 无此覆盖；int4 仍要求 `selector_rank % 128 == 0` |
+### sm86 本地补丁
 
-运行参数层面的适配（不改代码）：
-
-- `SEPPIA_PRUNED_UNEMBED=0` 仍能省约 0.25 GiB 静态显存；`--vram-reserve 512mb` 是 v0.8.1 的稳健默认。
-- v0.8.1 恢复 `--vision PATH` 空格写法，同时保留 `--vision-path PATH`；不要传旧 `--moe-host-mb 1536`。
-- v0.8.1 默认规划器会挂 16–18 个 host 层（pinned host 6.5–7.8 GiB），换取更高的每层专家命中率；如果更在意主机内存余量，可加 `--moe-host-budget 4G`，回到 9 个 host 层 / 4.11 GiB pinned host，实测吞吐约低 3%。
-- v0.8.1 的 Wave 2C hybrid CPU-in-place SpillMoe（#393/#398/#399）只接受 `mxfp4 + row_major` 专家；Qwen4 GGUF IQ4_XS/IQ3_S 仍走 `spill_mode=gpu / expert_backing=pinned_ram`，吃不到 CPU miss compute 加速。
-
-### `dense` 分支：Qwen3.8-27B dense（基于 v0.7.0）
-
-相对 v0.7 vendored 基线（`3e4ed5d9`）约 70 个文件 `+12,046 / -171`，其中 `src/models/qwen38` 为 11 个新文件，注册 family 为 `ArchFamily::qwen38`。
-
-- 文本专用、全权重驻留 VRAM 的 Qwen3.8-27B dense 路径（GGUF arch `qwen35`）
-- GGUF 权重加载：`bf16/f16/f32`，以及 `q4_k / q5_k / q6_k / iq4_xs / iq3_s / iq2_xxs / iq2_xs / iq2_s / q2_0`
-- 支持 Ternary Q2_0 的 Prism Hadamard 元数据（`prism.hadamard.version` 1/2，block 1024，归一化 Sylvester–Walsh 变换）
-- KV 全 VRAM：`bf16 / fp8 / seal4 / seal42 / seal3 / seal2`；SealKV prefill 带持久 unpack 缓存（多 chunk prompt）
-- 投机解码（仅 greedy）：外部 DFlash2 drafter（int4 block 8，tap layers `[5,19,33,47,61]`，约 1.1 GiB 预留）或内置 native MTP（`blk.64`，默认最多 7 tokens）
-- 默认权重排布为 raw row-major（`QWEN38_S8TC=1` 可切回 `s8tc_16x32` repack，但会多占约 4 GiB 显存）
-- `--prefill-chunk` 默认 2048，范围 `[32, 8192]`；按实测峰值预算 arena
-- 限制：不支持 raw `q8_0`；不支持 HF safetensors / EXL3；纯文本，不含视觉
-- 已知限制：DFlash2 / MTP 的 greedy 投机解码与 plain decode 并非逐 token 完全一致（首次分歧 16–105 token，batched verify kernel 非 bit-identical），详见 [docs/QWEN38.md](https://github.com/snenging/seppia-sm86/blob/dense/docs/QWEN38.md) 与 [docs/SPEC_ALIGNMENT.md](https://github.com/snenging/seppia-sm86/blob/dense/docs/SPEC_ALIGNMENT.md)
-
----
+- PLE-direct CUDA Graph：非 UVA 的 `--ple-io direct` 下，Qwen4 batch / spec decode 仍可捕获和 replay CUDA Graph。
+- DFlash2 codebook 覆盖：`SEPPIA_DFLASH2_CODEBOOK_QUANT=int4|int8|bf16`。
+- 宽轮 GDN 回放修复：按来源（窄轮/宽轮）分别从设备/主机 stash 提交已接受行，避免宽轮 accepted ≤8 时误用旧窄轮设备暂存。
+- Windows CPU 测试修复：无 symlink 权限时回退复制覆盖；`tier_disk` 损坏校验偏移更新到 token 数据区。
 
 ## 适配的模型架构
 
-| 分支 | 模型 | 架构要点 | 执行方式 |
-|---|---|---|---|
-| `sm86` | Qwen4-35B-A3B MoE | 40 层 MoE；外部 Q4 PLE 表；DFlash2 草稿 / 原生 MTP | 上游 v0.8.1 kernel；统一 R4 规划器 + `spill_mode=gpu` 的 host-backed 专家缓存 |
-| `dense` | Qwen3.8-27B dense（GGUF arch `qwen35`） | 64 层 = 48 Gated DeltaNet + 16 gated full-attention（interval 4）；hidden 5120；FFN 17408 dense SwiGLU；vocab 248320；GDN 16 QK / 48 V heads、head_dim 128、conv_k 4；full attention 24 Q / 4 KV heads、head_dim 256、Q+gate 交错、per-head QK RMSNorm、partial RoPE（rotary_dim 64，theta 1e7） | 文本专用、全权重驻留 VRAM；seal 系列 KV；DFlash2 或 native MTP 投机解码 |
-
----
+| 模型 | 架构要点 | 执行方式 |
+|---|---|---|
+| Qwen4-35B-A3B MoE | 40 层 MoE；外部 Q4 PLE 表；DFlash2 草稿 / 原生 MTP / 视觉 | 上游 v0.8.2 kernel；统一 R4 规划器 + `spill_mode=gpu` host-backed 专家缓存 |
+| Qwen3.8-27B dense（GGUF arch `qwen35`，注册为 `qwen38`） | 64 层 = 48 Gated DeltaNet + 16 gated full-attention（interval 4）；hidden 5120；FFN 17408 dense SwiGLU；vocab 248320；GDN 16 QK / 48 V heads、head_dim 128、conv_k 4；full attention 24 Q / 4 KV heads、head_dim 256、Q+gate 交错、per-head QK RMSNorm、partial RoPE（rotary_dim 64，theta 1e7） | 文本专用/多模态，全权重驻留 VRAM，seal 系列 KV，MTP / DFlash2 / suffix hybrid 投机 |
 
 ## 量化挡位
 
-### Qwen4-35B-A3B（`sm86`）
+### Qwen4-35B-A3B
 
 | 项 | 实测 / 推荐挡位 | 说明 |
 |---|---|---|
-| 模型权重 | `UD-IQ4_XS`（主推）；`GSQ-RCO-IQ3_S`（混合格式） | IQ4_XS 使用分片命名 GGUF（本机用无分片后缀单文件硬链接指向 shard 00001 加载）；IQ3_S 为 mostly iq3_s + iq3_xxs/iq1_m/iq2_xxs/iq2_xs/iq2_s/q4_k 混合层 |
-| KV cache | `kv=seal4` | 本分支实测组合 `--quant kv=seal4,draft=int4,vision=int8`；v0.8.1 新增 `q8_0` 别名；其他上游档位未重新标定 |
-| 草稿模型 | DFlash2，`draft=int4`，`--draft-tokens 7`；或内置原生 MTP `--drafter mtp --draft-tokens 7` | `SEPPIA_DFLASH2_CODEBOOK_QUANT=int4\|int8\|bf16` 可覆盖 DFlash2 codebook 量化；`--drafter none` 为无草稿模式 |
+| 模型权重 | `UD-IQ4_XS`（主推）；`GSQ-RCO-IQ3_S`（混合格式） | IQ4_XS 使用分片命名 GGUF；IQ3_S 为 mostly iq3_s + iq3_xxs/iq1_m/iq2_xxs/iq2_xs/iq2_s/q4_k 混合层 |
+| KV cache | `kv=seal4` | 实测组合 `--quant kv=seal4,draft=int4,vision=int8` |
+| 草稿模型 | DFlash2，`draft=int4`，`--draft-tokens 7`；或内置原生 MTP `--drafter mtp --draft-tokens 7` | `--drafter none` 为无草稿模式 |
 | 视觉权重 | `vision=int8` + `--vision dynamic` 层流式 | mmproj BF16 外置 |
-| 静态 VRAM | `SEPPIA_PRUNED_UNEMBED=0` + `--embed-host` + `--vram-reserve 512mb` | v0.8.1 默认布局：无草稿 17/40 host 层、DFlash2 16/40、MTP 17/40；`--vram-reserve 384mb` 可再快约 2–3% 但更紧 |
+| 静态 VRAM | `SEPPIA_PRUNED_UNEMBED=0` + `--embed-host` + `--vram-reserve 512mb` | v0.8.1 默认布局：无草稿 17/40 host 层、DFlash2 16/40、MTP 17/40 |
 
-### Qwen3.8-27B dense（`dense`）
+### Qwen3.8-27B dense
 
 | 项 | 支持 / 实测挡位 | 说明 |
 |---|---|---|
-| 模型权重格式 | `bf16 / f16 / f32`；`q4_k / q5_k / q6_k / iq4_xs / iq3_s / iq2_xxs / iq2_xs / iq2_s / q2_0` | 实测模型：IQ4_XS（FIT-13.5G）、Orca GSQ-RCO IQ3_XXS-v2.1、Ternary Q2_0-mtp；raw `q8_0` 拒绝 |
-| KV cache | `bf16 / fp8 / seal4 / seal42 / seal3 / seal2` | 兼容别名：`int8`、`k8v4` → `fp8`；`int4`、`fp4`、`tq4` → `seal4`；`tq3` → `seal3` |
-| 投机解码 | DFlash2 外部 drafter（int4）或内置 native MTP（1–7 tokens） | 仅 greedy 路径；可用 `QWEN38_NO_SPEC=1` / `--drafter none` 关闭 |
-| 权重排布 | 默认 raw row-major；`QWEN38_S8TC=1` 可启用 `s8tc_16x32` repack | repack 会额外占用约 4 GiB，20G 卡上可能挤占 KV/草稿空间 |
-
----
+| 模型权重格式 | `q4_k / q5_k / q6_k / iq4_xs / iq3_s / iq2_xxs / iq2_xs / iq2_s / q2_0`；`bf16 / f16 / f32` | 实测 `Qwen3.8-27B-CRACK-Q4_K_M.gguf`、`CRACK-IQ4_XS.gguf` 等 |
+| KV cache | `bf16 / fp8 / seal4 / seal42 / seal3 / seal2` | 别名：`int8`/`k8v4`→`fp8`，`int4`/`fp4`/`tq4`→`seal4`，`tq3`→`seal3` |
+| 投机解码 | 原生 MTP（1–7 tokens）或外部 DFlash2（int4），各自可叠加 suffix | 仅 greedy；`--drafter none` 关闭全部投机 |
+| 权重排布 | 默认 raw row-major；`QWEN38_S8TC=1` 启用 `s8tc_16x32` repack | repack 额外占约 4 GiB，20G 卡需注意余量 |
+| 上下文建议 | 代码/短上下文：`ctx 4096 + DFlash2 + chunk 1024`；长上下文：`ctx 32768 + MTP + chunk 2048` | Q4_K_M + seal4 + MTP 可开 32K；64K 建议 `kv=seal3`（历史探针见 `docs/qwen38_q4km_code_bench_20261220.md`） |
 
 ## 测试速度
 
-测试环境：**RTX 3080 20G（sm_86）/ Windows 11 / 32 GB RAM / CUDA 13.3 / 驱动 621.47**。除非另注，v0.8.1 数据来自同口径实测（`temperature=0.7`、`top_p=0.95`、`max_tokens=5000`、`seed=12345`；prefill 为 greedy `max_tokens=1`；`--ctx 262144 --prefill-chunk 4096 --ple-io direct --vram-reserve 512mb`，`SEPPIA_PRUNED_UNEMBED=0`）。
+测试环境：**RTX 3080 20G（sm_86）/ Windows 11 / 32 GB RAM / CUDA 13.3 / 驱动 621.47**。
 
-### `sm86` — Qwen4-35B-A3B IQ4_XS（v0.8.1 vs v0.8.0）
+### Qwen3.8-27B Q4_K_M（v0.8.2 实测）
 
-| 配置 | 布局 / pinned host | 写作 tok/s（ms/round, accept） | 代码 tok/s（ms/round, accept） | Prefill 8K / 16K / 32K tok/s |
+- 代码 bench 口径：`--suite code --bench-dir build/v081-sm86/bench-code-cleanup --effort low --quant kv=seal4 --limit 1 --runs 1 --tokens 512 --embed-host on --no-vision`。
+- `sm86` 当前 HEAD（含宽轮 GDN 修复）MTP+suffix k=7，`ctx=32768, chunk=2048` 与合并前基线 `03203b1a`（v0.8.1）交替 3 组：
+
+| 二进制 | decode tok/s（3 次） | 均值 | tok/verify | GPU util 均值 | 功耗均值 | VRAM 峰值 | 共享显存峰值 | 主机内存峰值 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 合并前 v0.8.1 `03203b1a` | 63.2 / 58.8 / 57.3 | 59.77 | 3.44 | 76.5% | 216.7 W | 18,310 MiB | 1,960 MiB | 13.82 GiB |
+| 当前 v0.8.2 | 61.3 / 59.8 / 60.2 | **60.43** | 3.50 | 73.5% | 209.7 W | 18,298 MiB | 1,959 MiB | 13.69 GiB |
+
+- 结论：当前比合并前基线 **+1.1%**，在单次运行 57–64 tok/s 的波动范围内；之前 64.0 vs 60.8 的差异是单次运行波动，不是上游合并回退。
+- 同口径历史单次结果：MTP k=7 `ctx=4096` 约 61.2 tok/s / 3.25 tok/verify；DFlash2 k=7 `ctx=4096, chunk=1024` + suffix 修复后单次 **83.7 tok/s / 4.29 tok/verify**（合并前同口径 83.0 / 4.41；合并刚完成时单次跑出 94.9 / 5.06，属于单次波动）；无草稿约 37.9 tok/s。
+  - DFlash2 该次资源实测：Argus 整进程 GPU 均值 53.76%、显存峰值 18,735 MiB、CPU 均值 8.59%、主机内存峰值 12.52 GiB；nvidia-smi 解码窗口 GPU 均值 66.05%、功耗 172.7 W、温度 32.4°C、显存峰值 18,725 MiB；WMI 共享显存峰值 1,969 MiB。
+- 正确性：4 个 prompt（Python、JSON、重复文本、LRU 代码）在无草稿、MTP+suffix、DFlash2+suffix 三模式下生成的 `token_ids` 全部逐位一致。
+- 资源明细：A/B 原始日志/JSON 位于 `seppia-sm86/build/v081-sm86/p1-ab-mtp-*.{log,json,res.json}`；显存峰值约 18.3 GiB，主机内存峰值约 13.7–13.8 GiB，32G 内存有充足余量。
+- 词嵌主机内存 A/B：`--embed-host on` 相比 off 专用显存下降约 684 MiB，MTP/DFlash2 decode 约 -0.2%，4K prefill 约 -1.0%（详见 `docs/qwen38_q4km_code_bench_20261220.md`）。
+
+### Qwen4-35B-A3B IQ4_XS（v0.8.2 smoke 回归）
+
+`--suite smoke --ctx 4096 --tokens 512 --limit 1 --runs 1 --no-vision --embed-host`，模型 `Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-IQ4_XS.gguf` + `Qwen4-35B-A3B-PLE-Q4.gguf`：
+
+| 配置 | chat tok/s | code tok/s | tok/verify（chat / code） | VRAM |
+|---|---:|---:|---|---:|
+| 无草稿 | 134.6 | 136.2 | - | 19.82–19.88 GiB |
+| DFlash2 k=7 | 176.9 | 188.2 | 3.87 / 3.71 | 19.78–19.80 GiB |
+| 原生 MTP k=7 | 179.5 | 236.0 | 2.78 / 3.41 | 19.86 GiB |
+
+同模型 v0.8.1 旧 smoke：无草稿 130.4 / 140.2，DFlash2 168.4 / 175.7，MTP 182.1 / 202.7 tok/s；v0.8.2 未出现回退（代码 DFlash2/MTP 提升）。
+
+### Qwen4 历史基准（v0.8.1 vs v0.8.0）
+
+测试口径：`temperature=0.7, top_p=0.95, max_tokens=5000, seed=12345`；`--ctx 262144 --prefill-chunk 4096 --ple-io direct --vram-reserve 512mb`，`SEPPIA_PRUNED_UNEMBED=0`。
+
+| 配置 | 布局 / pinned host | 写作 tok/s | 代码 tok/s | Prefill 8K / 16K / 32K tok/s |
 |---|---|---:|---:|---:|
-| v0.8.1 无草稿 | 17/40 host，241/256 slots ×17，6.57 GiB VRAM / 7.36 GiB host | 119.6（8.36 ms） | 127.8（7.82 ms） | 7157 / 7786 / 7335 |
-| v0.8.1 DFlash2 k=7 | 16/40 host，223/256 slots ×16，5.69 GiB VRAM / 6.95 GiB host | 89.3（22.60 ms, 1.02） | 271.8（19.59 ms, 4.33） | 6901 / 7459 / 7178 |
-| v0.8.1 原生 MTP k=7（固定阈值） | 17/40 host，218/256 slots ×17，5.94 GiB VRAM / 7.36 GiB host | 114.5（16.92 ms, 0.94） | 246.0（20.01 ms, 3.92） | 6405 / 6981 / 6466 |
-| v0.8.1 原生 MTP k=7 + 自适应阈值（分支 HEAD `09003245`，默认） | 16/40 host，215/256 slots ×16（kv-grow 后 203/256），5.50 GiB VRAM / 6.95 GiB host | **124.4**（15.71 ms, 0.95） | **250.2**（19.93 ms, 3.99） | —（本轮只复测 decode） |
-| v0.8.0 无草稿（历史基线） | 6/40 host，162/256 slots ×6，2.89 GiB host | 124.0（8.06 ms） | 128.6（7.78 ms） | 7943 / 8479 / 8256 |
-| v0.8.0 DFlash2 k=7（历史基线） | 9/40 host，165/256 slots ×9，4.11 GiB host | 102.8（17.15 ms, 0.75） | 248.4（18.57 ms, 3.61） | 7537 / 8055 / 7870 |
-| v0.8.0 原生 MTP k=7（历史基线） | 9/40 host，163/256 slots ×9，4.11 GiB host | 118.1（16.95 ms, 1.00） | 220.8（20.98 ms, 3.63） | 5409 / 6401 / 6069 |
-
-- v0.8.1 对 **DFlash2 代码** 提升到 271.8 tok/s（vs v0.8.0 248.4，+9.4%），原生 MTP 固定阈值下代码 246.0（+11.4%）；写作场景 DFlash2 回退到 89.3（v0.8.0 102.8，因每轮验证成本上升/接受率变化），无草稿与 prefill 比 v0.8.0 低约 3–9%（默认布局 host 层从 6–9 增至 16–17）。
-- **分支 HEAD `09003245`（未进 `sm86-v0.8.1-r1` 压缩包）新增 MTP 自适应置信度阈值（默认开启）**：按上一轮 `accepted / proposed` 的 EWMA 动态收紧 `tau_`（上限 0.9，只收紧不放宽）；同二进制 A/B 写作 `114.8 → 124.4 tok/s`（+8.4%）、代码 `248.3 → 250.2 tok/s`（+0.8%）。`SEPPIA_MTP_ADAPT_TAU=0` 回退固定阈值，`SEPPIA_MTP_ADAPT_TARGET`（默认 0.55）与 `SEPPIA_MTP_ADAPT_GAIN`（默认 0.6）可调。
-- 显存紧时 v0.8.1 仍会 `clamped prefill_chunk 4096 -> 2048`；`--vram-reserve 256mb` 仍会导致 8K/16K/32K prefill 退化到 1.4k/1.1k/0.85k，**不要用**；`--vram-reserve 384mb` 在旧固定阈值 MTP 下代码 252.9 tok/s（+2.8%），但 VRAM 峰值 19.91 GiB、pinned host 7.76 GiB，作为可选激进配置。
-- 主机内存：v0.8.1 默认 Argus 实测 decode 期间 `memUsed` 约 19.0–20.0 GiB（v0.8.0 约 17.2–17.8 GiB），仍低于 32G；更省内存可加 `--moe-host-budget 4G`（9/40 host 层、4.11 GiB pinned host，吞吐约再低 3%）。
-- 原生 MTP 在 v0.8.1 上游仍是固定 `tau`；本分支只改了自适应阈值，`run_adaptive_tail` 的逐 step D2H 同步、页锁主机专家 PCIe 搬运和串行 draft 链未改，仍是后续优化空间。DFlash2 / MTP 的 greedy 投机解码与 plain decode 不是逐 token bit-identical。
-- Argus 实测：无草稿整卡 86.0–90.3%、进程 79.2–88.1%；DFlash2 整卡 62.4–78.3%、进程 58.9–71.3%；旧固定阈值 MTP 整卡 72.7–75.8%、进程 66.6–73.6%；**自适应阈值 MTP** 写作整卡 73.6%/进程 68.9%，代码整卡 77.0%/进程 74.7%，显存均值约 19.3 GiB。完整明细见 `docs/seppia_v081_sm86_migration_20261220.md` 与 `docs/seppia_v081_runtime_bottleneck_20261220.md`。
-
-### `dense` — Qwen3.8-27B dense（RTX 3080 20G）
-
-稳态 greedy（`temperature=0`），除非另注为 121-token prompt + 256 生成；`free VRAM` 为权重加载后、KV/arena/drafter 分配前的空闲显存。
-
-| 模型（权重挡位） | 权重 VRAM | 加载后空闲 | 无投机 decode（bf16 / seal4） | Prefill（seal4） | 投机 decode |
-|---|---:|---:|---:|---:|---:|
-| IQ4_XS（FIT-13.5G） | 13,853 MiB | 4,899 MiB | 41.6 / 41.2 tok/s | 2,290 @chunk2048；2,575 @8192 | — |
-| Orca GSQ-RCO IQ3_XXS-v2.1 | 9,847 MiB | 8,767 MiB | 53.9 / 53.3 tok/s | ~1,855 @8192 | DFlash2：**~131 tok/s**（96 gen，81 accepted / 13 rounds） |
-| Ternary Q2_0-mtp | 7,490 MiB | 11,275 MiB | 67.4 / 67.0 tok/s | 1,724 @8192；1,481 @2048（6695 prompt） | native MTP：**79.4 tok/s**（96 gen，80 accepted / 14 rounds） |
-
-IQ4_XS + seal4 prefill chunk 扫描（6,695-token prompt，gen=1）：`1024：2,101`、`2048：2,290`、`4096：2,502`、`8192：2,575 tok/s`（默认 2048，4096 为速度/显存折中）。
-
----
+| v0.8.1 无草稿 | 17/40 host，6.57 GiB VRAM / 7.36 GiB host | 119.6 | 127.8 | 7157 / 7786 / 7335 |
+| v0.8.1 DFlash2 k=7 | 16/40 host，5.69 GiB VRAM / 6.95 GiB host | 89.3 | 271.8 | 6901 / 7459 / 7178 |
+| v0.8.1 MTP k=7 + 自适应阈值 | 16/40 host，5.50 GiB VRAM / 6.95 GiB host | 124.4 | 250.2 | — |
+| v0.8.0 DFlash2 k=7（历史） | 9/40 host，4.11 GiB host | 102.8 | 248.4 | 7537 / 8055 / 7870 |
 
 ## 快速使用
 
-模型权重、PLE、mmproj、DFlash2 均需自备，下载压缩包后直接使用包内 `bin\seppia.exe`（已附 CUDA 13 运行库）。
+模型权重、PLE、mmproj、DFlash2 均需自备；编译产物位于 `build/v081-sm86/seppia.exe`。
 
-### `sm86`：Qwen4-35B-A3B（IQ4_XS + DFlash2 推荐参数）
+### Qwen4-35B-A3B（IQ4_XS + DFlash2 推荐参数）
 
 ```bat
 set SEPPIA_PRUNED_UNEMBED=0
@@ -152,36 +143,54 @@ bin\seppia.exe serve <IQ4_XS.gguf> ^
   --vram-reserve 512mb --port 8100
 ```
 
-原生 MTP：把 drafter 参数换成 `--drafter mtp --draft-tokens 7`，`--quant kv=seal4,vision=int8`。自适应阈值默认开启，`SEPPIA_MTP_ADAPT_TAU=0` 可关闭。无草稿：`--drafter none` + `--quant kv=seal4,vision=int8`。
+原生 MTP：把 drafter 参数换成 `--drafter mtp --draft-tokens 7`，`--quant kv=seal4,vision=int8`。无草稿：`--drafter none`。
 
-### `dense`：Qwen3.8-27B dense
+### Qwen3.8-27B dense
 
 ```bat
-bin\seppia.exe serve <Qwen3.8-27B-dense.gguf> ^
-  --quant kv=seal4 --drafter none --prefill-chunk 4096 --port 8100
+rem 长上下文 + MTP（Q4_K_M 实测 32K + seal4 可启动）
+bin\seppia.exe serve <Qwen3.8-27B-CRACK-Q4_K_M.gguf> ^
+  --quant kv=seal4 --drafter mtp --draft-tokens 7 ^
+  --ctx 32768 --prefill-chunk 2048 --embed-host on --no-vision ^
+  --vram-reserve 512mb --port 8100
 ```
 
-需要 DFlash2 投机解码时加 `--drafter-path <DFlash2-BF16>`（仅 greedy）。
+DFlash2 短上下文（速度优先，≤4K）：
 
-### 源码编译（`sm86`，v0.8.1）
+```bat
+bin\seppia.exe serve <Qwen3.8-27B-CRACK-Q4_K_M.gguf> ^
+  --quant kv=seal4 --drafter dflash2 --drafter-path <Qwen3.8-27B-DFlash2-BF16> ^
+  --draft-tokens 7 --ctx 4096 --prefill-chunk 1024 --embed-host on --no-vision ^
+  --vram-reserve 512mb --port 8100
+```
+
+`--drafter none` 走无草稿；需要多模态时去掉 `--no-vision --vision-path <Qwen3.8-27B-mmproj-BF16.gguf>`；`--lora <adapter>` 仅支持静态 folded 模式。
+
+### 源码编译与回归（`sm86`，v0.8.2）
 
 环境：Windows 11 x64、VS2022 `vcvars64.bat`、CUDA 13.3、Ninja。
 
 ```bat
 cmake -S . -B build/v081-sm86 -G Ninja ^
   -DCMAKE_BUILD_TYPE=Release -DSEPPIA_ENABLE_CUDA=ON ^
-  -DCMAKE_CUDA_ARCHITECTURES=86 -DSEPPIA_BUILD_TESTS=OFF -DSEPPIA_BUILD_CLI=ON
-cmake --build build/v081-sm86 -j 12
+  -DCMAKE_CUDA_ARCHITECTURES=86 -DSEPPIA_BUILD_TESTS=ON -DSEPPIA_BUILD_CLI=ON
+cmake --build build/v081-sm86 --target seppia seppia_cpu_tests -j 8
 ```
 
-CPU 规划器单测：配置 `SEPPIA_BUILD_TESTS=ON` 后跑 `test_gpu_memory_plan`；本机 20G/32G 规划结果可用 `seppia.exe serve ... --gpu-plan` 预检。
+回归脚本：
 
----
+```powershell
+pwsh E:\AID\Xengines\tools\regress.ps1
+```
+
+脚本依次构建 `seppia` + `seppia_cpu_tests`、串行跑完整 ctest、运行 Qwen3.8 无草稿/MTP+suffix/DFlash2+suffix 的 4-prompt token 一致性校验、运行 Qwen4 无草稿/DFlash2/MTP smoke；可用 `-SkipBuild`、`-SkipCpu`、`-SkipGpu`、`-SkipQwen4Mtp` 裁剪。
 
 ## 文档与许可
 
 - `sm86` CLI 与环境变量：[docs/CLI.md](docs/CLI.md)
-- `dense` Qwen3.8 支持与性能说明：[dense:docs/QWEN38.md](https://github.com/snenging/seppia-sm86/blob/dense/docs/QWEN38.md)
-- `dense` 采样对齐：[dense:docs/SPEC_ALIGNMENT.md](https://github.com/snenging/seppia-sm86/blob/dense/docs/SPEC_ALIGNMENT.md)
+- 上游同步记录：`E:\AID\Xengines\docs\upstream_sync_20261221.md`
+- Qwen3.8 P2 能力与对齐记录：`E:\AID\Xengines\docs\qwen38_p2_upstream_alignment_20261220.md`
+- Qwen3.8 P1 合并后验证：`E:\AID\Xengines\docs\qwen38_v082_p1_validation_20261221.md`
+- 维护策略：`E:\AID\Xengines\docs\dense_sm86_maintenance_strategy_20261220.md`
 - 上游项目：[sfumato-ai/seppia](https://github.com/sfumato-ai/seppia)
 - 许可证沿用上游 [LICENSE](LICENSE)（BUSL-1.1，含商业使用门槛条款）；预编译包同时附带 `THIRD_PARTY_NOTICES.txt`。
