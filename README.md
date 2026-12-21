@@ -15,7 +15,7 @@ Seppia `v0.8.2` 的 `sm_86` 分支，额外支持 **Qwen3.8-27B dense**（GGUF a
 
 - 合入上游 `v0.8.2`（`dc0c076`）：弹性显存规划、ConsensusSuffix、Tree-DFlash2、自适应 MTP、DFlash2 per-layer KV ring / no-RoPE、dense S8TC 等。
 - Qwen3.8 dense 接入：权重加载、多模态、KV、投机解码、CUDA Graph、前缀缓存与磁盘 L3 KV、结构化输出、folded LoRA、`logprobs`。
-- `iq_ext` 多行 residual epilogue 修复；PTQ1_0 默认 drafts≤5 + 窄 suffix；`IQ3_XXS` 与 `IQ2_XXS` / `IQ2_XS` / `IQ2_S` 的 `m=2..8` 校验接入 int8 MMA（IQ2_XS / IQ2_S 用双 k16 半区缩放）。
+- `iq_ext` 多行 residual epilogue 修复；PTQ1_0 默认 drafts≤5 + 窄 suffix；`IQ3_XXS` / `IQ2_XXS` / `IQ2_XS` / `IQ2_S` / `Q2_K` / `Q3_K` / `IQ4_NL` 的 `m=2..8` 校验接入 int8 MMA（IQ2_XS / IQ2_S / Q2_K / Q3_K 用双 k16 半区缩放，Q2_K 另加半区 min 修正）。
 - DFlash2 / 无草稿模式跳过 Q4_K_M 内嵌的 `blk.64` MTP 权重（约 430 MiB）；`--drafter none` 不预留 MTP KV。
 - 长上下文显存：单 token decode arena 32 MiB；`--ctx >= 49152` 自动将 DFlash2 codebooks 放主机锁页内存；宽前缀 logits 8 行；另含 PLE-direct CUDA Graph、宽轮 GDN 回放修复、Windows CPU 测试修复、`SEPPIA_DFLASH2_CODEBOOK_QUANT=int4|int8|bf16`。
 - 其他：`QWEN38_S8TC=1` 启用 `s8tc_16x32` repack（额外约 4 GiB）；suffix 宽轮最多 128 行，`SEPPIA_MTP_SUFFIX=0` / `SEPPIA_DFLASH2_SUFFIX=0` 可分别关闭。
