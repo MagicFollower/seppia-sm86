@@ -6,6 +6,7 @@
 #include "core/math.h"
 #include "models/common/registry.h"
 #include "models/nemochonk/internal.h"
+#include "models/common/dflash2_config.h"
 #include "models/nemochonk/load.h"
 #include "models/nemochonk/mtp.h"
 #include "models/nemochonk/state.h"
@@ -137,6 +138,9 @@ NemochonkRuntime::~NemochonkRuntime() noexcept {
         if (state_->prefetch_stream_.get() != nullptr) {
             cuda::drain_teardown(state_->prefetch_stream_.get());
         }
+        if (state_->shared_stream_.get() != nullptr) {
+            cuda::drain_teardown(state_->shared_stream_.get());
+        }
         if (stream_.get() != nullptr) {
             cuda::clear_l2_access_window(stream_.get());
         }
@@ -152,7 +156,8 @@ NemochonkRuntime::~NemochonkRuntime() noexcept {
 }
 
 draft::Kind NemochonkRuntime::drafter_kind_for_path(const std::filesystem::path& path) const {
-    return is_nemochonk_mtp_checkpoint(path) ? draft::Kind::mtp : draft::Kind::none;
+    if (dflash2::is_dflash2_checkpoint(path)) return draft::Kind::dflash2;
+    return is_nemochonk_mtp_checkpoint(path) ? draft::Kind::hybrid : draft::Kind::none;
 }
 
 std::size_t NemochonkRuntime::kv_bytes_for(int ctx_tokens) const noexcept {

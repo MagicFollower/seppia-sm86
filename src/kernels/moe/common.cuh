@@ -90,21 +90,16 @@ template <ExpertFormat k_fmt>
 inline constexpr bool k_q8_needs_sum = weights::expert_spec(k_fmt).needs_q8_sum;
 
 
-inline constexpr int k_fast_nvfp4 = 0;
 inline constexpr int k_fast_mxfp8 = 1;
 inline constexpr int k_fast_fp8_block = 2;
 
 constexpr bool is_fast_expert_format(ExpertFormat fmt) noexcept {
-    return fmt == ExpertFormat::nvfp4 || fmt == ExpertFormat::mxfp8 ||
-           fmt == ExpertFormat::fp8_block;
+    return fmt == ExpertFormat::mxfp8 || fmt == ExpertFormat::fp8_block;
 }
 
 template <class Fn>
 inline void dispatch_fast_fmt(ExpertFormat fmt, Fn&& fn) {
     switch (fmt) {
-        case ExpertFormat::nvfp4:
-            fn(std::integral_constant<int, k_fast_nvfp4>{});
-            return;
         case ExpertFormat::mxfp8:
             fn(std::integral_constant<int, k_fast_mxfp8>{});
             return;
@@ -147,13 +142,7 @@ __device__ __forceinline__ uint64_t slot_mask(int e, int lo, int hi) {
     return static_cast<uint64_t>(m0) | (static_cast<uint64_t>(m1) << 32);
 }
 
-__device__ __forceinline__ float squared_relu_tanh_act(float x_f32, float clamp) {
-    const float x = round_bf16(x_f32);
-    if (x <= 0.0f) return 0.0f;
-    const float t = clamp > 0.0f ? (clamp * tanhf(x / clamp)) : x;
-    const float r = t > 0.0f ? t : 0.0f;
-    return isnan(x_f32) ? x_f32 : (r * r);
-}
+using kernels::squared_relu_tanh_act;
 
 template <bool k_softcap = true>
 __device__ __forceinline__ float swiglu_act(float gate_f32, float up_f32,
@@ -297,12 +286,14 @@ __device__ __forceinline__ void for_each_unique_slot(const int32_t* __restrict__
     if constexpr (!k_loop) {
         const int slot = blockIdx.y;
         const int e = pdl_load_dep_i32(idx + slot);
+        if (e < 0) return;
         const uint64_t mask = slot_mask(e, lo, hi);
         if (__ffsll(static_cast<long long>(mask)) - 1 == slot) fn(slot, e, mask);
     } else {
 #pragma unroll 1
         for (int slot = blockIdx.y; slot < nslots; slot += gridDim.y) {
             const int e = __shfl_sync(0xFFFFFFFFu, slot < 32 ? lo : hi, slot & 31);
+            if (e < 0) continue;
             const uint64_t mask = slot_mask(e, lo, hi);
             if (__ffsll(static_cast<long long>(mask)) - 1 == slot) fn(slot, e, mask);
         }

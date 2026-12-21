@@ -69,36 +69,6 @@ struct MissContext {
     bool active = false;
 };
 
-enum class PrefillGemmKind : std::uint8_t { nvfp4, mxfp4_120a, mxfp8_120a, fp8, q8, int8, bf16 };
-
-PrefillGemmKind pick_prefill_gemm(weights::ExpertFormat fmt, weights::GateUpLayout layout,
-                                  bool is_gate_up, int tokens,
-                                  const kernels::moe::LaunchPolicy& policy,
-                                  const kernels::moe::Shape& shape, bool force_bf16) noexcept {
-    if (force_bf16) return PrefillGemmKind::bf16;
-    if (kernels::moe::wgemm_nvfp4_supported(fmt, layout, is_gate_up, policy, shape)) {
-        return tokens >= k_w4a4_min_tokens ? PrefillGemmKind::nvfp4 : PrefillGemmKind::bf16;
-    }
-    if (kernels::moe::wgemm_mxfp4_supported(fmt, layout, is_gate_up, policy, shape)) {
-        return tokens >= k_w4a4_min_tokens ? PrefillGemmKind::mxfp4_120a : PrefillGemmKind::bf16;
-    }
-    if (kernels::moe::wgemm_mxfp8_120a_supported(fmt, layout, is_gate_up, policy, shape)) {
-        return tokens > kernels::moe::k_max_decode_m ? PrefillGemmKind::mxfp8_120a
-                                                     : PrefillGemmKind::bf16;
-    }
-    if (kernels::moe::wgemm_fp8_supported(fmt, layout, is_gate_up, policy, shape)) {
-        return PrefillGemmKind::fp8;
-    }
-    if (kernels::moe::wgemm_q8_supported(fmt, layout, is_gate_up, policy, shape)) {
-        return PrefillGemmKind::q8;
-    }
-    if (!policy.has_fp8 &&
-        kernels::moe::wgemm_int8_supported(fmt, layout, is_gate_up, policy, shape)) {
-        return PrefillGemmKind::int8;
-    }
-    return PrefillGemmKind::bf16;
-}
-
 bool is_block_scaled_moe_fmt(weights::ExpertFormat fmt) noexcept {
     return fmt == weights::ExpertFormat::nvfp4 || fmt == weights::ExpertFormat::mxfp4 ||
            fmt == weights::ExpertFormat::mxfp8 || fmt == weights::ExpertFormat::mxfp8_block32 ||
@@ -159,21 +129,29 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
                        bool force_bf16 = false, const float2* delta_gu = nullptr) {
     force_bf16 = force_bf16 || (delta_gu != nullptr);
     const PrefillGemmKind kind =
-        pick_prefill_gemm(fmt, layout, is_gate_up, tokens, policy, shape, force_bf16);
+        pick_moe_prefill_gemm(fmt, layout, is_gate_up, tokens, policy, shape, force_bf16);
     const int mma_min_tokens =
         (fmt == weights::ExpertFormat::nvfp4 || fmt == weights::ExpertFormat::mxfp4)
             ? k_w4a4_min_tokens
             : (kernels::moe::k_max_decode_m + 1);
-    if (!c.is_measuring() && is_block_scaled_moe_fmt(fmt) && tokens >= mma_min_tokens) {
-        const bool hit_120a = (kind == PrefillGemmKind::nvfp4 ||
-                               kind == PrefillGemmKind::mxfp4_120a ||
-                               kind == PrefillGemmKind::mxfp8_120a);
-        if (hit_120a) {
-            perf::state().moe_mma.hit(true);
-        } else if (policy.block_scaled_mma) {
-            perf::state().moe_mma.hit(
-                false, force_bf16 ? "lora delta requires bf16" : "block-scaled moe wgemm unsupported",
-                !force_bf16);
+    if (!c.is_measuring()) {
+        if (is_block_scaled_moe_fmt(fmt) && tokens >= mma_min_tokens) {
+            const bool hit_120a = (kind == PrefillGemmKind::nvfp4 ||
+                                   kind == PrefillGemmKind::mxfp4_120a ||
+                                   kind == PrefillGemmKind::mxfp8_120a);
+            if (hit_120a) {
+                perf::state().moe_mma.hit(true);
+            } else if (policy.block_scaled_mma) {
+                perf::state().moe_mma.hit(
+                    false,
+                    force_bf16 ? "lora delta requires bf16"
+                               : "block-scaled moe wgemm unsupported",
+                    !force_bf16);
+            }
+        }
+        if (kind == PrefillGemmKind::bf16 && fmt != weights::ExpertFormat::bf16 && !force_bf16) {
+            perf::state().note("moe_prefill_bf16_fallback",
+                               "nn::MoE quantized prefill fell back to bf16 dequant");
         }
     }
 
@@ -330,16 +308,6 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
         logits = logits_buf.data;
     }
 
-    kernels::moe::RouteWork work{};
-    if (!c.is_measuring()) {
-        work = kernels::moe::bind_route_work(route_ws, tokens, self.shape);
-        const RouterScore active_score = score.value_or(self.router_score);
-        kernels::moe::topk(logits, self.router_bias, tokens, idx_ptr, wts_out.data, work.counts,
-                           c.stream, self.shape, active_score, self.routed_scaling_factor,
-                           self.router_bias_alt, alt_bias_mask);
-        kernels::moe::route(idx_ptr, tokens, work, c.stream);
-    }
-
     const auto* x_u16 = reinterpret_cast<const std::uint16_t*>(x.data);
     auto* down_u16 = reinterpret_cast<std::uint16_t*>(down_out.data);
     const bool use_exl3_v2 = !use_stage && !use_cache && !has_lora_up &&
@@ -354,6 +322,18 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
         kernels::moe::wgemm_mxfp4_w4a8_supported(self.experts.w2_format,
                                                  weights::GateUpLayout::nongated, false, pol,
                                                  self.shape);
+
+    kernels::moe::RouteWork work{};
+    if (!c.is_measuring()) {
+        work = kernels::moe::bind_route_work(route_ws, tokens, self.shape);
+        if (use_mxfp4_w4a8 && tokens > 512) work.tile_rows = 96;
+        const RouterScore active_score = score.value_or(self.router_score);
+        kernels::moe::topk(logits, self.router_bias, tokens, idx_ptr, wts_out.data, work.counts,
+                           c.stream, self.shape, active_score, self.routed_scaling_factor,
+                           self.router_bias_alt, alt_bias_mask);
+        kernels::moe::route(idx_ptr, tokens, work, c.stream);
+    }
+
     Tensor<__nv_bfloat16> act{};
     if (!use_mxfp4_w4a8) {
         act = c.alloc<__nv_bfloat16>(tokens * self.shape.top_k, self.shape.inter);
@@ -499,6 +479,35 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
 
 }  // namespace
 
+PrefillGemmKind pick_moe_prefill_gemm(weights::ExpertFormat fmt, weights::GateUpLayout layout,
+                                      bool is_gate_up, int tokens,
+                                      const kernels::moe::LaunchPolicy& policy,
+                                      const kernels::moe::Shape& shape, bool force_bf16) noexcept {
+    if (force_bf16) return PrefillGemmKind::bf16;
+    if (tokens >= k_w4a4_min_tokens &&
+        kernels::moe::wgemm_nvfp4_supported(fmt, layout, is_gate_up, policy, shape)) {
+        return PrefillGemmKind::nvfp4;
+    }
+    if (tokens >= k_w4a4_min_tokens &&
+        kernels::moe::wgemm_mxfp4_supported(fmt, layout, is_gate_up, policy, shape)) {
+        return PrefillGemmKind::mxfp4_120a;
+    }
+    if (tokens > kernels::moe::k_max_decode_m &&
+        kernels::moe::wgemm_mxfp8_120a_supported(fmt, layout, is_gate_up, policy, shape)) {
+        return PrefillGemmKind::mxfp8_120a;
+    }
+    if (kernels::moe::wgemm_fp8_supported(fmt, layout, is_gate_up, policy, shape)) {
+        return PrefillGemmKind::fp8;
+    }
+    if (kernels::moe::wgemm_q8_supported(fmt, layout, is_gate_up, policy, shape)) {
+        return PrefillGemmKind::q8;
+    }
+    if (kernels::moe::wgemm_int8_supported(fmt, layout, is_gate_up, policy, shape)) {
+        return PrefillGemmKind::int8;
+    }
+    return PrefillGemmKind::bf16;
+}
+
 kernels::moe::WorkspaceBytes MoE::workspace_bytes(int max_m,
                                                   int max_prefill_tokens) const noexcept {
     kernels::moe::WorkspaceBytes wb = kernels::moe::workspace_bytes(
@@ -523,29 +532,19 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
     if (x.rows <= 0) return;
     const bool has_lora_up = (lora != nullptr && lora->has_up());
     const bool has_lora_down = (lora != nullptr && lora->has_down());
-    const bool wide_nvfp4 =
-        conv_w == nullptr && tree_mask == nullptr && !has_lora_down &&
-        kernels::moe::supports_nvfp4_bf16tc_decode(experts, x.rows, shape);
-    const bool wide_s8tc =
-        conv_w == nullptr && tree_mask == nullptr && !has_lora_down &&
-        kernels::moe::supports_fused_s8tc_decode(experts, x.rows, shape);
-    const bool wide_mxfp4 =
-        conv_w == nullptr && tree_mask == nullptr && !has_lora_up && !has_lora_down &&
-        experts.w13_format == weights::ExpertFormat::mxfp4 &&
-        experts.w2_format == weights::ExpertFormat::mxfp4 &&
-        static_cast<std::size_t>(x.rows) * static_cast<std::size_t>(shape.top_k) <=
-            static_cast<std::size_t>(kernels::moe::k_mxfp4_max_slots);
-    const bool use_exl3_v2 =
-        conv_w == nullptr && tree_mask == nullptr && !has_lora_up && !has_lora_down &&
-        kernels::moe::exl3_supports_v2(experts, x.rows, shape);
-    int max_decode_rows = kernels::dense::k_max_decode_m;
-    if (wide_nvfp4) max_decode_rows = std::max(max_decode_rows, kernels::moe::k_nvfp4_max_decode_m);
-    if (wide_s8tc) max_decode_rows = std::max(max_decode_rows, kernels::moe::k_s8tc_max_decode_m);
-    if (wide_mxfp4) max_decode_rows = std::max(max_decode_rows, kernels::moe::k_mxfp4_max_decode_m);
-    if (use_exl3_v2) max_decode_rows = std::max(max_decode_rows, kernels::moe::k_exl3_moe_max_m);
+    const int max_decode_rows = std::max(
+        kernels::moe::k_max_decode_m,
+        kernels::moe::decode_chunk_limit(experts, shape, conv_w != nullptr, tree_mask != nullptr,
+                                         has_lora_up, has_lora_down));
     if (x.rows > max_decode_rows || x.cols != shape.hidden) {
         throw std::invalid_argument("MoE::decode: shape mismatch");
     }
+    const bool wide_nvfp4 =
+        conv_w == nullptr && tree_mask == nullptr && !has_lora_down &&
+        kernels::moe::supports_nvfp4_bf16tc_decode(experts, x.rows, shape);
+    const bool use_exl3_v2 =
+        conv_w == nullptr && tree_mask == nullptr && !has_lora_up && !has_lora_down &&
+        kernels::moe::exl3_supports_v2(experts, x.rows, shape);
 
     const kernels::moe::LaunchPolicy pol =
         moe_policy(detail::resolve_facts(facts), detail::resolve_paths(paths));
@@ -618,6 +617,34 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
     } else {
         kernels::moe::down(act_u16, x.rows, idx, wts, experts, conv_w, conv_state, out_f32,
                            conv_hist_f32, mws, pol, c.stream, shape);
+    }
+}
+
+void MoE::decode_chunked(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
+                         const float* wts, float* out_f32,
+                         const kernels::moe::Workspace& ws) const {
+    if (x.rows <= 0) return;
+    const bool has_lora_up = (lora != nullptr && lora->has_up());
+    const bool has_lora_down = (lora != nullptr && lora->has_down());
+    const int step =
+        kernels::moe::decode_chunk_limit(experts, shape, false, false, has_lora_up, has_lora_down);
+    if (x.rows <= step) {
+        decode(c, x, idx, wts, nullptr, nullptr, out_f32, nullptr, nullptr, ws);
+        return;
+    }
+    for (int r0 = 0; r0 < x.rows; r0 += step) {
+        auto sc = c.scope();
+        const int chunk = std::min(step, x.rows - r0);
+        const Tensor<const __nv_bfloat16> x_slice{
+            c.is_measuring() ? x.data : (x.data + static_cast<std::size_t>(r0) * x.cols), chunk,
+            x.cols};
+        const std::size_t pair_off =
+            static_cast<std::size_t>(r0) * static_cast<std::size_t>(shape.top_k);
+        const std::size_t out_off =
+            static_cast<std::size_t>(r0) * static_cast<std::size_t>(shape.hidden);
+        decode(c, x_slice, idx != nullptr ? (idx + pair_off) : nullptr,
+               wts != nullptr ? (wts + pair_off) : nullptr, nullptr, nullptr,
+               out_f32 != nullptr ? (out_f32 + out_off) : nullptr, nullptr, nullptr, ws);
     }
 }
 

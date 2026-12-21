@@ -211,7 +211,7 @@ const float* Inkling2Runtime::run_step(int m) {
         .kv_format = state_->kv_format,
         .bucket_slots = 1,
         .rows = m,
-        .max_ctx_tokens = state_->max_ctx_tokens,
+        .max_ctx_tokens = cfg_.max_ctx_tokens,
         .history = step_has_history_[su],
         .record_taps = record_taps,
     };
@@ -239,7 +239,7 @@ void Inkling2Runtime::run_greedy_step1() {
         .kv_format = state_->kv_format,
         .bucket_slots = 1,
         .rows = 1,
-        .max_ctx_tokens = state_->max_ctx_tokens,
+        .max_ctx_tokens = cfg_.max_ctx_tokens,
         .history = false,
         .record_taps = record_taps,
         .pruned_ws = pruned_unembed_.ws.scratch,
@@ -287,7 +287,7 @@ void Inkling2Runtime::run_topk_step1(int top_k, bool use_pruned, const head::Sam
         .bucket_slots = 1,
         .rows = 1,
         .top_k = top_k,
-        .max_ctx_tokens = state_->max_ctx_tokens,
+        .max_ctx_tokens = cfg_.max_ctx_tokens,
         .history = false,
         .record_taps = record_taps,
         .pruned_ws = use_pruned ? pruned_unembed_.ws.scratch : nullptr,
@@ -400,7 +400,7 @@ void Inkling2Runtime::decode_visit_attn(
         attn_mod.facts = &cfg_.facts;
         attn_mod.paths = &p_cfg;
         attn_mod.max_ctx_tokens =
-            layer.full ? (state_->max_ctx_tokens > 0 ? state_->max_ctx_tokens : state_->cap_ctx_tokens)
+            layer.full ? (cfg_.max_ctx_tokens > 0 ? cfg_.max_ctx_tokens : state_->cap_ctx_tokens)
                        : k_window;
         attn_mod.window = layer.full ? 0 : k_window;
         attn_mod.log_scaling = layer.full;
@@ -1291,6 +1291,10 @@ PrefillResult Inkling2Runtime::prefill(const PrefillRequest& req, draft::Drafter
 
     const bool paged = !req.page_ids.empty();
     if (!paged) {
+        if (req.start_pos >= 0 && req.start_pos + total > state_->max_ctx_tokens &&
+            req.start_pos + total <= cfg_.max_ctx_tokens) {
+            (void)grow_kv_pages(math::ceil_div(req.start_pos + total, k_page_tokens));
+        }
         SEPPIA_CHECK(req.start_pos >= 0 && req.start_pos + total <= state_->max_ctx_tokens,
                      "inkling2::prefill: token range exceeds max_ctx_tokens");
     } else {
@@ -1425,6 +1429,8 @@ void Inkling2Runtime::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, con
             }
             return;
         }
+        perf::state().note("inkling2_fp8_prefill_fallback",
+                           "inkling2 prefill fp8_gemm unsupported; using bf16");
     } else if (try_i8) {
         auto sc = c.scope();
         auto w_ws =
@@ -1469,6 +1475,10 @@ void Inkling2Runtime::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, con
     auto bf_scope = c.scope();
     const void* w_bf16 = w.data;
     if (w.format != weights::DenseFormat::bf16) {
+        if (!try_fp8) {
+            perf::state().note("inkling2_dense_dequant_fallback",
+                               "inkling2 prefill quantized dense fell back to bf16 dequant");
+        }
         auto w_tmp = c.alloc<uint16_t>(w.rows, w.cols);
         dense::dequant_rows(w, w_tmp.data, c.stream);
         w_bf16 = w_tmp.data;
@@ -1493,13 +1503,23 @@ void Inkling2Runtime::prefill_embed_chunk(nn::Ctx& c, int t_len, const ResidualB
     if (c.is_measuring()) return;
 
     const std::size_t tok_bytes = static_cast<std::size_t>(t_len) * sizeof(int32_t);
-    if (scratch_->token_stage_host) {
-        if (scratch_->token_stage_busy) cuda::sync_stage(scratch_->token_stage_done);
-        std::memcpy(scratch_->token_stage_host.data(), chunk_tokens.data(), tok_bytes);
-        CUDA_CHECK(cudaMemcpyAsync(tokens_i32.data, scratch_->token_stage_host.data(), tok_bytes,
-                                   cudaMemcpyHostToDevice, c.stream));
-        scratch_->token_stage_done.record(c.stream);
-        scratch_->token_stage_busy = true;
+    if (scratch_->token_stage_host && scratch_->token_stage_host.bytes() >= sizeof(int32_t)) {
+        const std::size_t cap_bytes =
+            (scratch_->token_stage_host.bytes() / sizeof(int32_t)) * sizeof(int32_t);
+        const auto* src = reinterpret_cast<const std::byte*>(chunk_tokens.data());
+        auto* dst = reinterpret_cast<std::byte*>(tokens_i32.data);
+        for (std::size_t off = 0; off < tok_bytes; off += cap_bytes) {
+            const std::size_t chunk = std::min(cap_bytes, tok_bytes - off);
+            if (scratch_->token_stage_busy) {
+                cuda::sync_stage(scratch_->token_stage_done);
+                scratch_->token_stage_busy = false;
+            }
+            std::memcpy(scratch_->token_stage_host.data(), src + off, chunk);
+            CUDA_CHECK(cudaMemcpyAsync(dst + off, scratch_->token_stage_host.data(), chunk,
+                                       cudaMemcpyHostToDevice, c.stream));
+            scratch_->token_stage_done.record(c.stream);
+            scratch_->token_stage_busy = true;
+        }
     } else {
         perf::state().note("pageable_h2d", "inkling2::prefill: token stage fell back to pageable");
         CUDA_CHECK(cudaMemcpyAsync(tokens_i32.data, chunk_tokens.data(), tok_bytes,
@@ -2052,10 +2072,14 @@ void Inkling2Runtime::prefill_chunk(nn::Ctx& c, int max_chunk, int t_len, int po
 }
 
 std::size_t Inkling2Runtime::measure_prefill_scratch(int max_chunk) {
-    nn::Ctx m = nn::Ctx::measure();
     const std::vector<ChunkImageSpan> empty_imgs;
-    prefill_chunk(m, max_chunk, max_chunk, 0, cfg_.enable_spec, empty_imgs, {}, nullptr, true);
-    return m.total_bytes();
+    std::size_t peak = 0;
+    for (int g : nn::prefill_measure_grid(max_chunk)) {
+        nn::Ctx m = nn::Ctx::measure();
+        prefill_chunk(m, max_chunk, g, 0, cfg_.enable_spec, empty_imgs, {}, nullptr, true);
+        peak = std::max(peak, m.total_bytes());
+    }
+    return peak;
 }
 
 }  // namespace seppia::models::inkling2

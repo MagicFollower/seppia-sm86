@@ -155,7 +155,10 @@ BatchSpec Qwen4Runtime::batch_spec() const noexcept {
         state_->host_prefill_tokens_pinned[0] != nullptr) {
         s.packed_prefill_cap_tokens = std::min(prefill_chunk_cap(), state_->prefill_tok_ring_cap);
     }
-    s.has_offloaded_experts = (weights_ != nullptr && weights_->moe_host_layers > 0);
+    s.has_offloaded_experts =
+        (weights_ != nullptr &&
+         (cfg_.memory_plan.has_spilled_experts || weights_->moe_cache.is_degraded() ||
+          (weights_->spill_moe != nullptr && weights_->spill_moe->lent_bytes() > 0)));
     s.supports_device_drafts = (weights_ != nullptr && !weights_->embed_on_host);
     const int gdn_hd = model_.gdn_head_dim > 0 ? model_.gdn_head_dim : k_gdn_head_dim;
     const int gdn_ck = model_.gdn_conv_k > 0 ? model_.gdn_conv_k : k_gdn_conv_k;
@@ -619,6 +622,7 @@ void Qwen4Runtime::allocate_batch_state(const PoolConfig& cfg) {
     state_->host_slot_ple_prev.assign(static_cast<std::size_t>(total_slots), {});
     for (auto& p : state_->host_slot_ple_prev) p.fill(-1);
     state_->host_slot_pos.assign(static_cast<std::size_t>(total_slots), 0);
+    state_->rope_pos_delta.fill(0);
 
     state_->batch_sampler.init(model_.vocab_size, slots, max_rows, 0.0f, max_rows, k_graph_top_k);
 }
@@ -629,18 +633,17 @@ void Qwen4Runtime::init_batch_pool(const PoolConfig& cfg) {
     SEPPIA_CHECK(cfg.reserved_kv_pages >= 1, "qwen4::init_batch_pool: reserved_kv_pages < 1");
     flush_pending_gdn_if_needed(stream_.get());
     clear_all_graphs();
+    const ElasticCtxBounds bounds =
+        resolve_elastic_ctx_bounds(cfg, kernels::attn::k_kv_page_tokens);
     state_->max_slots = cfg.max_slots;
     state_->checkpoint_slots = std::clamp(cfg.checkpoint_slots, 0, k_max_checkpoint_slots);
-    state_->max_kv_pages = cfg.reserved_kv_pages;
-    state_->max_pages_per_slot = cfg.reserved_kv_pages;
+    state_->max_kv_pages = bounds.reserved_kv_pages;
+    state_->max_pages_per_slot = bounds.reserved_kv_pages;
     state_->fitted_spec_verify_rows =
         std::clamp(cfg.max_spec_verify_rows, 0, k_max_spec_verify_rows);
 
-    const int total_ctx = cfg.reserved_kv_pages * kernels::attn::k_kv_page_tokens;
-    const int init_ctx =
-        cfg.initial_kv_pages > 0
-            ? std::min(total_ctx, cfg.initial_kv_pages * kernels::attn::k_kv_page_tokens)
-            : 0;
+    const int total_ctx = bounds.reserved_ctx_tokens;
+    const int init_ctx = cfg.initial_kv_pages > 0 ? bounds.initial_mapped_ctx_tokens : 0;
     allocate_state(total_ctx, init_ctx);
     allocate_batch_state(cfg);
     allocate_scratch();
@@ -735,6 +738,7 @@ void Qwen4Runtime::reset_slot(int32_t slot_id) {
     if (static_cast<std::size_t>(slot_id) < state_->host_slot_pos.size()) {
         state_->host_slot_pos[static_cast<std::size_t>(slot_id)] = 0;
     }
+    state_->rope_pos_delta[static_cast<std::size_t>(slot_id)] = 0;
 }
 
 void Qwen4Runtime::set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) {
@@ -839,6 +843,8 @@ void Qwen4Runtime::copy_slot(SlotRef dst_ref, SlotRef src_ref) {
         state_->host_slot_ple_prev[static_cast<std::size_t>(src)];
     state_->host_slot_pos[static_cast<std::size_t>(dst)] =
         state_->host_slot_pos[static_cast<std::size_t>(src)];
+    state_->rope_pos_delta[static_cast<std::size_t>(dst)] =
+        state_->rope_pos_delta[static_cast<std::size_t>(src)];
     if (dst_ref.kind == SlotKind::active && src_ref.kind == SlotKind::active &&
         state_->batch_sampler.is_initialized()) {
         state_->batch_sampler.copy_slot(dst_ref.id, src_ref.id, s);

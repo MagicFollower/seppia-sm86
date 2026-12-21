@@ -10,6 +10,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
+#include "kernels/blas/blas.h"
 #include "kernels/common/s8tc_moe_layout.h"
 #include "kernels/dense/dense.h"
 #include "kernels/moe/cache.h"
@@ -394,7 +395,7 @@ class Loader {
     Loader(const checkpoint::Bundle& bundle, cuda::Uploader& uploader, cuda::Heap& heap,
            Stream stream, weights::DenseFormat target_dense,
            weights::Exl3DenseMode exl3_dense_mode = weights::Exl3DenseMode::native,
-           bool dense_fp8_repack = false)
+           bool dense_fp8_repack = false, bool allow_nvfp4_lt = false)
         : bundle_(bundle),
           uploader_(uploader),
           heap_(heap),
@@ -402,6 +403,7 @@ class Loader {
           target_dense_(target_dense),
           exl3_dense_mode_(exl3_dense_mode),
           dense_fp8_repack_(dense_fp8_repack),
+          allow_nvfp4_lt_(allow_nvfp4_lt),
           is_gguf_(bundle.container() == weights::Container::gguf) {
         if (!is_gguf_) {
             if (bundle_.contains("model.language_model.embed_tokens.weight")) {
@@ -487,6 +489,13 @@ class Loader {
 
     void flush() {
         host_stage_.flush_to(pending_, uploader_, stream_);
+        if (!pending_nvfp4_swizzle_.empty()) {
+            for (const model::Nvfp4SwizzleJob& j : pending_nvfp4_swizzle_) {
+                kernels::dense::swizzle_nvfp4_scales_128x4(j.src_scales, j.rows, j.cols,
+                                                           j.dst_swizzled, stream_);
+            }
+            pending_nvfp4_swizzle_.clear();
+        }
         if (!pending_host_reads_.empty()) {
             uploader_.read_host_batch(pending_host_reads_);
             pending_host_reads_.clear();
@@ -968,28 +977,25 @@ class Loader {
     weights::Dense dense(std::string_view name, int rows, int cols,
                          std::optional<weights::DenseFormat> force_fmt = std::nullopt,
                          bool allow_exl3_transcode = true, bool allow_s8tc = true,
-                         bool allow_fp8_repack = true) {
+                         bool allow_fp8_repack = true, bool allow_nvfp4_swizzle = true) {
         if (has_lora(name)) {
             return dense_lora(name, rows, cols, force_fmt, allow_fp8_repack);
         }
-        if (!is_gguf_ && !bundle_.contains(name)) {
+        if (!is_gguf_) {
             const std::string_view stem = lora::strip_weight_suffix(name);
-            if (const auto ct = model::detect_ct_nvfp4(bundle_, stem); ct.has_value()) {
+            if (const auto nv = model::detect_nvfp4_dense(bundle_, stem); nv.has_value()) {
                 SEPPIA_CHECK(rows > 0 && cols > 0 && (cols % 16) == 0,
-                             "qwen4 load: CT-NVFP4 dense requires cols % 16 == 0 for " +
+                             "qwen4 load: nvfp4 dense requires cols % 16 == 0 for " +
                                  std::string(name));
-                const checkpoint::TensorInfo& tp = bundle_.require(ct->weight_packed);
-                const checkpoint::TensorInfo& ts = bundle_.require(ct->weight_scale);
+                const checkpoint::TensorInfo& tp = bundle_.require(nv->weight);
+                const checkpoint::TensorInfo& ts = bundle_.require(nv->weight_scale);
                 const std::size_t expect_w =
                     static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 2);
                 const std::size_t expect_s =
                     static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 16);
                 SEPPIA_CHECK(tp.bytes == expect_w && ts.bytes == expect_s,
-                             "qwen4 load: CT-NVFP4 dense size mismatch for " + std::string(name));
-                const std::vector<float> gs = bundle_.read_f32(ct->weight_global_scale);
-                SEPPIA_CHECK(gs.size() == 1u && std::isfinite(gs[0]) && gs[0] > 0.0f,
-                             "qwen4 load: invalid CT-NVFP4 weight_global_scale for " +
-                                 std::string(name));
+                             "qwen4 load: nvfp4 dense size mismatch for " + std::string(name));
+                const model::Nvfp4DenseScales scales = model::read_nvfp4_dense_scales(bundle_, *nv);
                 void* d_ptr = raw_upload(tp);
                 void* sc_ptr = raw_upload(ts);
                 weights::Dense out{};
@@ -998,10 +1004,20 @@ class Loader {
                 out.rows = rows;
                 out.cols = cols;
                 out.format = weights::DenseFormat::nvfp4;
-                out.global_scale = 1.0f / gs[0];
+                out.global_scale = scales.global_scale;
+                out.act_scale = scales.act_scale;
+                if (allow_nvfp4_swizzle &&
+                    model::should_swizzle_nvfp4_dense(rows, cols, out.act_scale, out.nvfp4_act_mode,
+                                                      allow_nvfp4_lt_)) {
+                    auto* swz = static_cast<uint8_t*>(
+                        heap_.alloc(kernels::dense::nvfp4_swizzled_scale_bytes(rows, cols), 256));
+                    out.swizzled_scales = swz;
+                    pending_nvfp4_swizzle_.push_back(model::Nvfp4SwizzleJob{
+                        static_cast<const uint8_t*>(sc_ptr), swz, rows, cols});
+                }
                 return out;
             }
-            if (has_exl3_module(bundle_, stem)) {
+            if (!bundle_.contains(name) && has_exl3_module(bundle_, stem)) {
                 if (allow_exl3_transcode && exl3_dense_mode_ == weights::Exl3DenseMode::q8_0) {
                     const std::string stem_s(stem);
                     const std::size_t need =
@@ -1263,24 +1279,11 @@ class Loader {
         const std::size_t aligned_need = math::align_up(total_bytes, std::size_t{256});
 
         if (aligned_need > k_q8_batch_bytes) {
-            cuda::DeviceBuffer temp_stage(aligned_need);
-            auto* dst_base = static_cast<std::byte*>(temp_stage.data());
-            std::vector<cuda::UploadSlice> slices;
-            slices.reserve(parts.size());
-            std::size_t part_off = 0;
-            for (const auto& [tp, rp] : parts) {
-                slices.push_back(cuda::UploadSlice{
-                    tp->mapped,
-                    tp->file_offset,
-                    tp->bytes,
-                    dst_base + part_off,
-                    tp->mapped ? nullptr : tp->data,
-                });
-                part_off += tp->bytes;
-            }
-            uploader_.upload(slices, stream_);
-            kernels::dense::repack_to_s8tc(temp_stage.data(), fmt, total_rows, cols, dst, stream_);
-            cuda::sync_setup(stream_);
+            std::vector<model::TensorUploadPart> up_parts;
+            up_parts.reserve(parts.size());
+            for (const auto& [tp, rp] : parts) up_parts.push_back(model::TensorUploadPart{tp, rp});
+            model::upload_repack_s8tc_chunked(up_parts, total_rows, cols, fmt, dst, uploader_,
+                                              stream_);
             return weights::Dense{dst, nullptr, nullptr, nullptr, total_rows, cols, 0, fmt, 0, 0,
                                   0, weights::DenseLayout::s8tc_16x32};
         }
@@ -1320,24 +1323,11 @@ class Loader {
         const std::size_t aligned_need = math::align_up(total_bytes, std::size_t{256});
 
         if (aligned_need > k_q8_batch_bytes) {
-            cuda::DeviceBuffer temp_stage(aligned_need);
-            auto* dst_base = static_cast<std::byte*>(temp_stage.data());
-            std::vector<cuda::UploadSlice> slices;
-            slices.reserve(parts.size());
-            std::size_t part_off = 0;
-            for (const auto& [tp, rp] : parts) {
-                slices.push_back(cuda::UploadSlice{
-                    tp->mapped,
-                    tp->file_offset,
-                    tp->bytes,
-                    dst_base + part_off,
-                    tp->mapped ? nullptr : tp->data,
-                });
-                part_off += tp->bytes;
-            }
-            uploader_.upload(slices, stream_);
-            kernels::dense::split_q8_0(temp_stage.data(), n_blk, d, ds_dst, stream_);
-            cuda::sync_setup(stream_);
+            std::vector<model::TensorUploadPart> up_parts;
+            up_parts.reserve(parts.size());
+            for (const auto& [tp, rp] : parts) up_parts.push_back(model::TensorUploadPart{tp, rp});
+            model::upload_split_q8_0_chunked(up_parts, total_rows, cols, d, ds_dst, uploader_,
+                                             stream_);
             return weights::Dense{d, ds_dst, nullptr, nullptr, total_rows, cols, 0,
                                   weights::DenseFormat::q8_0};
         }
@@ -2321,6 +2311,7 @@ class Loader {
     weights::DenseFormat target_dense_ = weights::DenseFormat::bf16;
     weights::Exl3DenseMode exl3_dense_mode_ = weights::Exl3DenseMode::native;
     bool dense_fp8_repack_ = false;
+    bool allow_nvfp4_lt_ = false;
     bool is_gguf_ = false;
     std::string hf_prefix_;
     static constexpr std::size_t k_q8_batch_bytes = std::size_t{32} << 20;
@@ -2366,6 +2357,7 @@ class Loader {
     };
 
     std::vector<cuda::UploadSlice> pending_;
+    std::vector<model::Nvfp4SwizzleJob> pending_nvfp4_swizzle_;
     std::vector<cuda::HostReadSlice> pending_host_reads_;
     model::HostStage host_stage_;
     cuda::DeviceBuffer quant_stage_;
@@ -2565,23 +2557,22 @@ std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int lru_slots
     std::size_t vram = cache::bytes(experts, lru_slots, fetch_scratch_slots);
     cache::Table t = cache::bind(w.heap.alloc(vram, 256), experts, lru_slots, fetch_scratch_slots);
     std::array<void*, cache::k_max_planes> dst{};
-    std::size_t layer_slot_bytes = 0;
     for (std::size_t i = 0; i < src.size(); ++i) {
         if (src[i] == nullptr) continue;
         const std::size_t stride = total[i] / e;
         const std::size_t pool = static_cast<std::size_t>(total_slots) * stride;
         if (cuda::vmm_supported() && pool >= k_vmm_plane_min_bytes) {
-            MoeCachePlane mp{};
+            model::MoeCachePlane mp{};
             mp.stride_bytes = stride;
             mp.fetch_scratch_slots = fetch_scratch_slots;
+            mp.max_slots = lru_slots;
             mp.heap.reserve(pool);
             const std::size_t gran = mp.heap.granularity_bytes();
             mp.chunk_bytes = gran;
             mp.heap.grow(pool, gran);
             dst[i] = mp.heap.base();
             vram += mp.heap.mapped_bytes();
-            layer_slot_bytes += stride;
-            w.moe_cache_planes.push_back(std::move(mp));
+            w.moe_cache.planes.push_back(std::move(mp));
         } else {
             dst[i] = w.heap.alloc(pool, 256);
             vram += pool;
@@ -2597,7 +2588,7 @@ std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int lru_slots
     ex.w2_factor = dst[5] != nullptr ? static_cast<const float*>(dst[5]) : ex.w2_factor;
     cache::seed(t, stream);
     lw.moe.cache = t;
-    w.moe_cache_slot_bytes += layer_slot_bytes;
+    w.moe_cache.tables.push_back(&lw.moe.cache);
     return vram;
 }
 
@@ -2666,7 +2657,8 @@ void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model
     int cached = 0;
     int min_lru_slots = 0;
     bool has_fetch_scratch = false;
-    w.moe_cache_planes.reserve(w.layers.size() * 2);
+    w.moe_cache.planes.reserve(w.layers.size() * 2);
+    w.moe_cache.tables.reserve(w.layers.size());
     for (std::size_t il = 0; il < w.layers.size(); ++il) {
         const gpu::LayerExpertPlan lp =
             layer_expert_plan_for(mem_plan, static_cast<int>(il), experts);
@@ -2689,9 +2681,9 @@ void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model
     const int decode_m = cfg.enable_spec ? k_max_decode_m : 1;
     const int min_live_floor =
         std::min(std::max(1, experts - 1), std::max(1, decode_m * std::max(1, model.top_k)));
-    w.moe_cache_max_slots = min_lru_slots;
-    w.moe_cache_live_slots = min_lru_slots;
-    w.moe_cache_floor_slots = has_fetch_scratch ? 0 : std::min(min_lru_slots, min_live_floor);
+    w.moe_cache.max_slots = min_lru_slots;
+    w.moe_cache.live_slots = min_lru_slots;
+    w.moe_cache.floor_slots = has_fetch_scratch ? 0 : std::min(min_lru_slots, min_live_floor);
     char msg[224];
     std::snprintf(msg, sizeof(msg),
                   "qwen4: moe-cache %d/%d slots x %d layers (%.2f GiB VRAM), %.2f GiB pinned host",
@@ -2748,8 +2740,10 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
         dense_fmt = weights::DenseFormat::int8;
     }
     const bool dense_fp8_repack = cfg.policy.dense_fp8_repack && cfg.facts.has_fp8;
+    const bool allow_nvfp4_lt =
+        cfg.facts.has_block_scaled_mma && kernels::blas::supports_nvfp4_gemm();
     Loader ld(bundle, uploader, w->heap, stream, dense_fmt, cfg.profile.precision.exl3_dense,
-              dense_fp8_repack);
+              dense_fp8_repack, allow_nvfp4_lt);
 
     const int hidden = model.hidden;
     const int vocab = model.vocab_size;
@@ -2923,7 +2917,7 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
         }
     } else {
         w->embed = ld.dense(embed_name, vocab, hidden, weights::DenseFormat::bf16, true, false,
-                            false);
+                            false, false);
         w->embed_on_host = false;
     }
 
@@ -2946,7 +2940,7 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
         head_fmt = weights::DenseFormat::int8;
     }
     w->lm_head =
-        ld.dense(head_name, vocab, hidden, head_fmt, false, allow_head_s8tc, false);
+        ld.dense(head_name, vocab, hidden, head_fmt, false, allow_head_s8tc, false, false);
 
     w->layers.resize(static_cast<std::size_t>(model.num_layers));
     w->resolved_policy.wproj.resize(static_cast<std::size_t>(model.num_layers), dense_fmt);
@@ -3469,8 +3463,10 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
         dense_fmt = weights::DenseFormat::int8;
     }
     const bool dense_fp8_repack = cfg.policy.dense_fp8_repack && cfg.facts.has_fp8;
+    const bool allow_nvfp4_lt =
+        cfg.facts.has_block_scaled_mma && kernels::blas::supports_nvfp4_gemm();
     Loader ld(bundle, uploader, w->heap, stream, dense_fmt, cfg.profile.precision.exl3_dense,
-              dense_fp8_repack);
+              dense_fp8_repack, allow_nvfp4_lt);
 
     const int hidden = model.hidden;
     const int hc_count = model.hc_count > 0 ? model.hc_count : k_hc_count;

@@ -54,6 +54,15 @@ void test_step_graph_key_and_io_fallback() {
     k_q4.flags |= static_cast<uint16_t>(nc::k_step_mtp_q4_head);
     SEPPIA_TEST_CHECK(!(k2 == k_q4));
 
+    for (const uint16_t flag : {static_cast<uint16_t>(nc::k_step_tree_verify),
+                                static_cast<uint16_t>(nc::k_step_record_taps),
+                                static_cast<uint16_t>(nc::k_step_mtp_shortlist_narrow),
+                                static_cast<uint16_t>(nc::k_step_mtp_shortlist_128k)}) {
+        nc::StepGraphKey kf = k2;
+        kf.flags |= flag;
+        SEPPIA_TEST_CHECK(!(k2 == kf));
+    }
+
     nc::StepGraphKey k_keys{};
     k_keys.bucket_rows = 2;
     k_keys.bucket_slots = 1;
@@ -330,6 +339,463 @@ void test_mtp_q4_s8tc_draft_head_graph_parity(const GpuContext& gpu) {
     SEPPIA_TEST_EQ(ref_arg, peak_row);
     SEPPIA_TEST_EQ(q4_arg, peak_row);
     SEPPIA_TEST_CHECK(cos_sim > 0.99);
+
+    const auto narrow_slice = weights::slice_rows(q4_head, 0, 256);
+    SEPPIA_TEST_CHECK(narrow_slice.has_value());
+    SEPPIA_TEST_EQ(narrow_slice->rows, 256);
+    SEPPIA_TEST_EQ(narrow_slice->data, q4_head.data);
+    cuda::DeviceBuffer d_narrow_logits(std::size_t{256} * sizeof(float));
+    nn::Tensor<float> narrow_out{static_cast<float*>(d_narrow_logits.data()), 1, 256};
+    nn::LmHead narrow_lm{*narrow_slice, &facts, &paths};
+    nn::Ctx nc_ctx = nn::Ctx::over(ws.data(), ws.capacity_bytes(), stream);
+    narrow_lm.forward(nc_ctx, tx, narrow_out);
+    CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+    std::vector<float> h_narrow(256);
+    CUDA_CHECK(cudaMemcpy(h_narrow.data(), d_narrow_logits.data(), h_narrow.size() * sizeof(float),
+                          cudaMemcpyDeviceToHost));
+    for (int i = 0; i < 256; ++i) {
+        SEPPIA_TEST_NEAR(h_narrow[static_cast<std::size_t>(i)], h_q4[static_cast<std::size_t>(i)],
+                         1e-4f);
+    }
+
+    cuda::DeviceBuffer d_nv_codes(static_cast<std::size_t>(vocab) * static_cast<std::size_t>(cols) / 2u);
+    cuda::DeviceBuffer d_nv_scales(static_cast<std::size_t>(vocab) * static_cast<std::size_t>(cols) / 16u);
+    float gs = 0.0f;
+    nc::kernels_nc::pack_bf16_to_nvfp4(d_w.data(), vocab, cols,
+                                       static_cast<uint8_t*>(d_nv_codes.data()),
+                                       static_cast<uint8_t*>(d_nv_scales.data()), &gs, stream);
+    CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+    SEPPIA_TEST_CHECK(gs > 0.0f && std::isfinite(gs));
+    weights::Dense nv_head{};
+    nv_head.data = d_nv_codes.data();
+    nv_head.scales = d_nv_scales.data();
+    nv_head.rows = vocab;
+    nv_head.cols = cols;
+    nv_head.global_scale = gs;
+    nv_head.format = weights::DenseFormat::nvfp4;
+    nv_head.layout = weights::DenseLayout::row_major;
+    cuda::DeviceBuffer d_nv_dq(static_cast<std::size_t>(vocab) * static_cast<std::size_t>(cols) *
+                               sizeof(uint16_t));
+    kernels::dense::dequant_rows(nv_head, static_cast<__nv_bfloat16*>(d_nv_dq.data()), stream);
+    CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+    std::vector<uint16_t> h_nv_dq(static_cast<std::size_t>(vocab) * static_cast<std::size_t>(cols));
+    CUDA_CHECK(cudaMemcpy(h_nv_dq.data(), d_nv_dq.data(), h_nv_dq.size() * sizeof(uint16_t),
+                          cudaMemcpyDeviceToHost));
+    double nv_dot = 0.0, nv_nr = 0.0, nv_nq = 0.0;
+    for (std::size_t i = 0; i < host_w.size(); ++i) {
+        const double a = seppia::bf16_to_f32(host_w[i]);
+        const double b = seppia::bf16_to_f32(h_nv_dq[i]);
+        nv_dot += a * b;
+        nv_nr += a * a;
+        nv_nq += b * b;
+    }
+    SEPPIA_TEST_CHECK(nv_dot / std::sqrt(nv_nr * nv_nq) > 0.96);
+}
+
+void test_dflash2_fused_tap_and_tree_compact_parity(const GpuContext& gpu) {
+    Rng rng(707);
+    const Stream stream = gpu.stream.get();
+    const int rows = 8;
+    const int dim = 256;
+    const int num_taps = 5;
+    const int tap_slot = 2;
+    const int tap_stride = num_taps * dim;
+
+    std::vector<float> h_streams(static_cast<std::size_t>(rows) * 3u * dim);
+    std::vector<float> h_mix(9);
+    std::vector<float> h_write(3);
+    std::vector<float> h_read(3);
+    std::vector<float> h_norm(static_cast<std::size_t>(dim));
+    std::vector<uint16_t> h_upd(static_cast<std::size_t>(rows) * dim);
+    for (float& v : h_streams) v = static_cast<float>(0.4 * rng.normal());
+    for (float& v : h_mix) v = static_cast<float>(0.3 * rng.normal());
+    for (float& v : h_write) v = static_cast<float>(0.3 * rng.normal());
+    for (float& v : h_read) v = static_cast<float>(0.3 * rng.normal());
+    for (float& v : h_norm) v = 1.0f + static_cast<float>(0.1 * rng.normal());
+    for (uint16_t& v : h_upd) v = seppia::f32_to_bf16(static_cast<float>(0.3 * rng.normal()));
+
+    auto d_streams_fused = upload(h_streams);
+    auto d_streams_ref = upload(h_streams);
+    auto d_mix = upload(h_mix);
+    auto d_write = upload(h_write);
+    auto d_read = upload(h_read);
+    auto d_norm = upload(h_norm);
+    auto d_upd = upload(h_upd);
+    cuda::DeviceBuffer d_out_fused(static_cast<std::size_t>(rows) * dim * sizeof(uint16_t));
+    cuda::DeviceBuffer d_out_ref(static_cast<std::size_t>(rows) * dim * sizeof(uint16_t));
+    cuda::DeviceBuffer d_taps_fused(static_cast<std::size_t>(rows) * tap_stride * sizeof(uint16_t));
+    cuda::DeviceBuffer d_taps_ref(static_cast<std::size_t>(rows) * tap_stride * sizeof(uint16_t));
+    CUDA_CHECK(cudaMemsetAsync(d_taps_fused.data(), 0, d_taps_fused.bytes(),
+                               static_cast<cudaStream_t>(stream)));
+    CUDA_CHECK(cudaMemsetAsync(d_taps_ref.data(), 0, d_taps_ref.bytes(),
+                               static_cast<cudaStream_t>(stream)));
+
+    auto* tap_fused_ptr = static_cast<__nv_bfloat16*>(d_taps_fused.data()) +
+                          static_cast<std::size_t>(tap_slot) * dim;
+    auto* tap_ref_ptr =
+        static_cast<__nv_bfloat16*>(d_taps_ref.data()) + static_cast<std::size_t>(tap_slot) * dim;
+
+    const nc::kernels_nc::WideResOutSpec o_fused{
+        .read_w3 = static_cast<const float*>(d_read.data()),
+        .norm_w = static_cast<const float*>(d_norm.data()),
+        .out_bf16 = d_out_fused.data(),
+        .tap_bf16 = tap_fused_ptr,
+        .tap_stride_elems = tap_stride,
+    };
+    nc::kernels_nc::wide_res_write_mix_read_norm(
+        static_cast<float*>(d_streams_fused.data()), static_cast<const float*>(d_mix.data()),
+        static_cast<const float*>(d_write.data()), d_upd.data(), nullptr, nullptr, o_fused, nullptr,
+        rows, dim, 1e-5f, stream, false);
+
+    nc::kernels_nc::wide_res_write_mix(static_cast<float*>(d_streams_ref.data()),
+                                       static_cast<const float*>(d_mix.data()),
+                                       static_cast<const float*>(d_write.data()), d_upd.data(),
+                                       nullptr, rows, dim, stream, nullptr, false);
+    nc::kernels_nc::wide_res_read_bf16(static_cast<const float*>(d_streams_ref.data()),
+                                       static_cast<const float*>(d_read.data()), tap_ref_ptr,
+                                       tap_stride, rows, dim, stream, false);
+    nc::kernels_nc::wide_res_read_norm(static_cast<const float*>(d_streams_ref.data()),
+                                       static_cast<const float*>(d_read.data()),
+                                       static_cast<const float*>(d_norm.data()), d_out_ref.data(),
+                                       rows, dim, 1e-5f, stream, nullptr, nullptr, false, false);
+    CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+
+    std::vector<uint16_t> h_tap_fused(static_cast<std::size_t>(rows) * tap_stride);
+    std::vector<uint16_t> h_tap_ref(static_cast<std::size_t>(rows) * tap_stride);
+    CUDA_CHECK(cudaMemcpy(h_tap_fused.data(), d_taps_fused.data(), d_taps_fused.bytes(),
+                          cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_tap_ref.data(), d_taps_ref.data(), d_taps_ref.bytes(),
+                          cudaMemcpyDeviceToHost));
+    for (std::size_t i = 0; i < h_tap_fused.size(); ++i) {
+        SEPPIA_TEST_EQ(h_tap_fused[i], h_tap_ref[i]);
+    }
+
+    kernels::TreeCommit tc{};
+    tc.count = 4;
+    tc.path[0] = 0;
+    tc.path[1] = 2;
+    tc.path[2] = 5;
+    tc.path[3] = 7;
+    auto d_tc = upload(std::vector<kernels::TreeCommit>{tc});
+    cuda::DeviceBuffer d_taps_compact(static_cast<std::size_t>(rows) * tap_stride *
+                                      sizeof(uint16_t));
+    nc::kernels_nc::compact_taps_rows_bf16(
+        d_taps_fused.data(), d_taps_compact.data(),
+        static_cast<const kernels::TreeCommit*>(d_tc.data()), tap_stride, stream);
+    CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+
+    std::vector<uint16_t> h_taps_compact(static_cast<std::size_t>(tc.count) * tap_stride);
+    CUDA_CHECK(cudaMemcpy(h_taps_compact.data(), d_taps_compact.data(),
+                          h_taps_compact.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    for (int i = 0; i < tc.count; ++i) {
+        const int src_row = tc.path[i];
+        for (int e = 0; e < tap_stride; ++e) {
+            SEPPIA_TEST_EQ(
+                h_taps_compact[static_cast<std::size_t>(i) * tap_stride + e],
+                h_tap_fused[static_cast<std::size_t>(src_row) * tap_stride + e]);
+        }
+    }
+
+    const int idx_hd = 64;
+    const int idx_row_bytes = idx_hd;
+    const int pos0 = 5;
+    std::vector<uint8_t> h_pool0(static_cast<std::size_t>(pos0 + rows) * idx_row_bytes);
+    std::vector<uint8_t> h_pool1(static_cast<std::size_t>(pos0 + rows) * idx_row_bytes);
+    for (std::size_t i = 0; i < h_pool0.size(); ++i) {
+        h_pool0[i] = static_cast<uint8_t>((i * 17u + 3u) & 0xFFu);
+        h_pool1[i] = static_cast<uint8_t>((i * 31u + 11u) & 0xFFu);
+    }
+    auto d_pool0 = upload(h_pool0);
+    auto d_pool1 = upload(h_pool1);
+    std::array<uint8_t*, 2> pools_host{static_cast<uint8_t*>(d_pool0.data()),
+                                       static_cast<uint8_t*>(d_pool1.data())};
+    nc::kernels_nc::compact_qsa_idx_pool(pools_host.data(), 2, pos0, idx_hd, nullptr, 0,
+                                         static_cast<const kernels::TreeCommit*>(d_tc.data()),
+                                         stream);
+    CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+    std::vector<uint8_t> got_p0(h_pool0.size());
+    std::vector<uint8_t> got_p1(h_pool1.size());
+    CUDA_CHECK(cudaMemcpy(got_p0.data(), d_pool0.data(), got_p0.size(), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got_p1.data(), d_pool1.data(), got_p1.size(), cudaMemcpyDeviceToHost));
+    for (int i = 0; i < tc.count; ++i) {
+        const std::size_t dst_off = static_cast<std::size_t>(pos0 + i) * idx_row_bytes;
+        const std::size_t src_off = static_cast<std::size_t>(pos0 + tc.path[i]) * idx_row_bytes;
+        for (int b = 0; b < idx_row_bytes; ++b) {
+            SEPPIA_TEST_EQ(got_p0[dst_off + b], h_pool0[src_off + b]);
+            SEPPIA_TEST_EQ(got_p1[dst_off + b], h_pool1[src_off + b]);
+        }
+    }
+
+    nc::kernels_nc::GdpShape gs{};
+    gs.heads = 4;
+    gs.qk_dim = 128;
+    gs.v_dim = 64;
+    gs.num_updates = 3;
+    gs.conv_k = 4;
+    const int ch = gs.channels();
+    const std::size_t rec_elems =
+        static_cast<std::size_t>(gs.heads) * gs.qk_dim * gs.v_dim;
+    std::vector<uint16_t> h_qkv(static_cast<std::size_t>(rows) * ch);
+    std::vector<uint16_t> h_a(static_cast<std::size_t>(rows) * gs.heads);
+    std::vector<uint16_t> h_b(static_cast<std::size_t>(rows) * gs.num_updates * gs.heads);
+    std::vector<float> h_neg_a(static_cast<std::size_t>(gs.heads), -0.5f);
+    std::vector<float> h_dt_b(static_cast<std::size_t>(gs.heads), 0.1f);
+    std::vector<float> h_rec0(rec_elems);
+    for (uint16_t& v : h_qkv) v = seppia::f32_to_bf16(static_cast<float>(0.2 * rng.normal()));
+    for (uint16_t& v : h_a) v = seppia::f32_to_bf16(static_cast<float>(0.2 * rng.normal()));
+    for (uint16_t& v : h_b) v = seppia::f32_to_bf16(static_cast<float>(0.2 * rng.normal()));
+    for (float& v : h_rec0) v = static_cast<float>(0.1 * rng.normal());
+
+    const std::vector<uint8_t> h_parent{255, 0, 0, 1, 2, 2, 4, 5};
+    auto d_qkv = upload(h_qkv);
+    auto d_a = upload(h_a);
+    auto d_b = upload(h_b);
+    auto d_neg_a = upload(h_neg_a);
+    auto d_dt_b = upload(h_dt_b);
+    auto d_parent = upload(h_parent);
+    auto d_rec_tree = upload(h_rec0);
+    auto d_rec_seq = upload(h_rec0);
+    cuda::DeviceBuffer d_gdp_tree_out(static_cast<std::size_t>(rows) * gs.out_dim() *
+                                      sizeof(uint16_t));
+    cuda::DeviceBuffer d_gdp_seq_out(static_cast<std::size_t>(tc.count) * gs.out_dim() *
+                                     sizeof(uint16_t));
+
+    nc::kernels_nc::gdp_decode(d_qkv.data(), d_a.data(), d_b.data(),
+                               static_cast<const float*>(d_neg_a.data()),
+                               static_cast<const float*>(d_dt_b.data()),
+                               static_cast<float*>(d_rec_tree.data()), d_gdp_tree_out.data(), rows,
+                               gs, false, static_cast<const uint8_t*>(d_parent.data()), stream);
+    for (int step = 0; step < tc.count; ++step) {
+        const int r = tc.path[step];
+        nc::kernels_nc::gdp_decode(
+            static_cast<const uint16_t*>(d_qkv.data()) + static_cast<std::size_t>(r) * ch,
+            static_cast<const uint16_t*>(d_a.data()) + static_cast<std::size_t>(r) * gs.heads,
+            static_cast<const uint16_t*>(d_b.data()) +
+                static_cast<std::size_t>(r) * gs.num_updates * gs.heads,
+            static_cast<const float*>(d_neg_a.data()), static_cast<const float*>(d_dt_b.data()),
+            static_cast<float*>(d_rec_seq.data()),
+            static_cast<uint16_t*>(d_gdp_seq_out.data()) +
+                static_cast<std::size_t>(step) * gs.out_dim(),
+            1, gs, true, nullptr, stream);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+
+    std::vector<uint16_t> h_tree_out(static_cast<std::size_t>(rows) * gs.out_dim());
+    std::vector<uint16_t> h_seq_out(static_cast<std::size_t>(tc.count) * gs.out_dim());
+    CUDA_CHECK(cudaMemcpy(h_tree_out.data(), d_gdp_tree_out.data(), d_gdp_tree_out.bytes(),
+                          cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_seq_out.data(), d_gdp_seq_out.data(), d_gdp_seq_out.bytes(),
+                          cudaMemcpyDeviceToHost));
+    for (int step = 0; step < tc.count; ++step) {
+        const int r = tc.path[step];
+        for (int o = 0; o < gs.out_dim(); ++o) {
+            SEPPIA_TEST_NEAR(
+                seppia::bf16_to_f32(h_tree_out[static_cast<std::size_t>(r) * gs.out_dim() + o]),
+                seppia::bf16_to_f32(h_seq_out[static_cast<std::size_t>(step) * gs.out_dim() + o]),
+                2e-2f);
+        }
+    }
+}
+
+void test_mtp_step_graph_no_slot_overwrite(const GpuContext& gpu) {
+    Rng rng(20261221);
+    const Stream stream = gpu.stream.get();
+    const int vocab = 1024;
+    const int hidden = 512;
+    constexpr int k_steps = 6;
+
+    std::vector<uint16_t> h_unembed(static_cast<std::size_t>(vocab) * hidden);
+    for (uint16_t& v : h_unembed) v = seppia::f32_to_bf16(static_cast<float>(0.08 * rng.normal()));
+    const std::array<int32_t, k_steps + 1> chain_a{11, 137, 293, 419, 613, 787, 941};
+    const std::array<int32_t, k_steps + 1> chain_b{23, 181, 331, 509, 677, 829, 997};
+    for (int r = 0; r < vocab; ++r) {
+        double nrm = 0.0;
+        for (int c = 0; c < hidden; ++c) {
+            const float v = seppia::bf16_to_f32(h_unembed[static_cast<std::size_t>(r) * hidden + c]);
+            nrm += static_cast<double>(v) * static_cast<double>(v);
+        }
+        const float inv = static_cast<float>(1.0 / std::sqrt(std::max(nrm, 1e-6)));
+        for (int c = 0; c < hidden; ++c) {
+            const float v =
+                seppia::bf16_to_f32(h_unembed[static_cast<std::size_t>(r) * hidden + c]) * inv;
+            h_unembed[static_cast<std::size_t>(r) * hidden + c] = seppia::f32_to_bf16(v);
+        }
+    }
+
+    std::vector<uint16_t> h_embed(static_cast<std::size_t>(vocab) * hidden, 0u);
+    auto wire_chain = [&](const std::array<int32_t, k_steps + 1>& chain, float base_boost) {
+        for (int d = 0; d < k_steps; ++d) {
+            const int32_t src_tok = chain[static_cast<std::size_t>(d)];
+            const int32_t dst_tok = chain[static_cast<std::size_t>(d + 1)];
+            const float boost = base_boost + 1.5f * static_cast<float>(d);
+            for (int c = 0; c < hidden; ++c) {
+                const float wv = seppia::bf16_to_f32(
+                    h_unembed[static_cast<std::size_t>(dst_tok) * hidden + c]);
+                h_embed[static_cast<std::size_t>(src_tok) * hidden + c] =
+                    seppia::f32_to_bf16(boost * wv);
+            }
+        }
+    };
+    wire_chain(chain_a, 8.0f);
+    wire_chain(chain_b, 9.0f);
+
+    auto d_unembed = upload(h_unembed);
+    auto d_embed = upload(h_embed);
+    weights::Dense w_unembed{};
+    w_unembed.data = d_unembed.data();
+    w_unembed.rows = vocab;
+    w_unembed.cols = hidden;
+    w_unembed.format = weights::DenseFormat::bf16;
+
+    weights::Dense w_embed{};
+    w_embed.data = d_embed.data();
+    w_embed.rows = vocab;
+    w_embed.cols = hidden;
+    w_embed.format = weights::DenseFormat::bf16;
+
+    const auto idx_bytes = kernels::head::pruned::index_bytes(vocab, hidden);
+    const std::size_t ws_bytes = kernels::head::pruned::workspace_bytes(1, vocab);
+    cuda::Arena idx_arena(idx_bytes.total_bytes);
+    cuda::Arena ws_arena(ws_bytes);
+    const auto mode = kernels::head::pruned::default_mma_mode(gpu.facts.cc_major);
+    const auto idx = kernels::head::pruned::bind_index(idx_arena.data(), idx_arena.capacity_bytes(),
+                                                       vocab, hidden, gpu.facts.sms, mode);
+    const kernels::head::pruned::Workspace pws{ws_arena.data(), ws_arena.capacity_bytes()};
+    kernels::head::pruned::build(w_unembed, idx, stream);
+    CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+
+    struct StepOutPair {
+        int32_t tok = 0;
+        float prob = 0.0f;
+    };
+    static_assert(sizeof(StepOutPair) == 8);
+
+    cuda::Arena io_arena(4096);
+    auto* ibase = static_cast<std::byte*>(io_arena.data());
+    auto* dev_step_tok = reinterpret_cast<int32_t*>(ibase);
+    auto* dev_step_out = reinterpret_cast<StepOutPair*>(ibase + 256);
+    auto* dev_h0 = reinterpret_cast<__nv_bfloat16*>(ibase + 512);
+    auto* dev_h1 = reinterpret_cast<__nv_bfloat16*>(ibase + 512 + hidden * sizeof(uint16_t));
+    auto* dev_prop_tokens = reinterpret_cast<int32_t*>(ibase + 512 + 2 * hidden * sizeof(uint16_t));
+
+    auto pinned_opt = cuda::try_pin(512);
+    SEPPIA_TEST_CHECK(pinned_opt.has_value());
+    auto* host_tok_in = reinterpret_cast<int32_t*>(pinned_opt->data());
+    auto* host_out = reinterpret_cast<StepOutPair*>(pinned_opt->data() + 64);
+
+    cuda::Arena scratch(std::size_t{1} << 20);
+    model::GraphCache<nc::StepGraphKey, std::monostate, nc::k_step_graph_cache_cap> graph_cache;
+
+    auto run_chain = [&](int32_t anchor, bool use_graph, std::array<int32_t, k_steps>& out_toks,
+                         std::array<float, k_steps>& out_probs) {
+        int32_t cur_tok = anchor;
+        for (int d = 0; d < k_steps; ++d) {
+            *host_tok_in = cur_tok;
+            CUDA_CHECK(cudaMemcpyAsync(dev_step_tok, host_tok_in, sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, stream));
+            __nv_bfloat16* h_out = ((d + 1) & 1) ? dev_h1 : dev_h0;
+            auto emit = [&](nn::Ctx& c) {
+                nn::Embedding{w_embed, nullptr, &gpu.paths, 1e-5f}.forward(
+                    c, dev_step_tok, 1, nn::Tensor<__nv_bfloat16>{h_out, 1, hidden});
+                kernels::head::pruned::argmax(h_out, 1, w_unembed, idx, &dev_step_out->tok, pws,
+                                              c.stream, nullptr, 30.0f, &dev_step_out->prob);
+            };
+            if (use_graph) {
+                nc::StepGraphKey key{};
+                key.bucket_rows = 1;
+                key.bucket_slots = 1;
+                key.head_kind = nc::StepHeadKind::pruned_argmax;
+                key.step_kind = nc::StepKind::mtp_propose;
+                key.flags = static_cast<uint16_t>(nc::k_step_mtp_early_stop);
+                key.mtp_steps = (d == 0) ? uint8_t{0} : static_cast<uint8_t>(1 + (d & 1));
+                const auto res = model::capture_or_replay(
+                    graph_cache, key, static_cast<cudaStream_t>(stream), [&] {
+                        nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), stream);
+                        emit(c);
+                    });
+                SEPPIA_TEST_CHECK(res.status != model::GraphReplay::fallback);
+            } else {
+                nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), stream);
+                emit(c);
+            }
+            CUDA_CHECK(cudaMemcpyAsync(host_out, dev_step_out, sizeof(StepOutPair),
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+            cur_tok = host_out->tok;
+            out_toks[static_cast<std::size_t>(d)] = cur_tok;
+            out_probs[static_cast<std::size_t>(d)] = host_out->prob;
+        }
+        std::copy_n(out_toks.data(), k_steps, host_tok_in);
+        CUDA_CHECK(cudaMemcpyAsync(dev_prop_tokens, host_tok_in,
+                                   static_cast<std::size_t>(k_steps) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+    };
+
+    for (const auto& chain : {chain_a, chain_b}) {
+        std::array<int32_t, k_steps> eager_toks{}, graph_toks{};
+        std::array<float, k_steps> eager_probs{}, graph_probs{};
+        run_chain(chain[0], false, eager_toks, eager_probs);
+        run_chain(chain[0], true, graph_toks, graph_probs);
+        for (int d = 0; d < k_steps; ++d) {
+            const auto ud = static_cast<std::size_t>(d);
+            SEPPIA_TEST_EQ(eager_toks[ud], chain[ud + 1]);
+            SEPPIA_TEST_EQ(graph_toks[ud], eager_toks[ud]);
+            SEPPIA_TEST_CHECK(graph_probs[ud] == eager_probs[ud]);
+            SEPPIA_TEST_CHECK(std::isfinite(graph_probs[ud]) && graph_probs[ud] > 0.5f &&
+                              graph_probs[ud] <= 1.0f);
+        }
+        std::array<int32_t, k_steps> dev_uploaded{};
+        CUDA_CHECK(cudaMemcpy(dev_uploaded.data(), dev_prop_tokens,
+                              static_cast<std::size_t>(k_steps) * sizeof(int32_t),
+                              cudaMemcpyDeviceToHost));
+        for (int d = 0; d < k_steps; ++d) {
+            SEPPIA_TEST_EQ(dev_uploaded[static_cast<std::size_t>(d)],
+                           graph_toks[static_cast<std::size_t>(d)]);
+        }
+    }
+
+    draft::DraftPolicy pol(false);
+    SEPPIA_TEST_CHECK(!pol.should_continue_chain(1, 1, 2, 3, 1.99, 0.99, 0.0, false));
+    SEPPIA_TEST_CHECK(!pol.should_continue_chain(1, 1, 2, 3, 1.99, 0.99, 0.0, true));
+
+    nc::StepGraphKey k_steps1{};
+    k_steps1.bucket_rows = 1;
+    k_steps1.bucket_slots = 1;
+    k_steps1.head_kind = nc::StepHeadKind::pruned_argmax;
+    k_steps1.step_kind = nc::StepKind::mtp_propose;
+    k_steps1.flags = 0;
+    k_steps1.mtp_steps = 1;
+
+    nc::StepGraphKey k_early0 = k_steps1;
+    k_early0.flags = static_cast<uint16_t>(nc::k_step_mtp_early_stop);
+    k_early0.mtp_steps = 0;
+    nc::StepGraphKey k_early1 = k_early0;
+    k_early1.mtp_steps = 1;
+    SEPPIA_TEST_CHECK(!(k_steps1 == k_early0));
+    SEPPIA_TEST_CHECK(!(k_steps1 == k_early1));
+
+    for (const auto& chain : {chain_a, chain_b}) {
+        *host_tok_in = chain[0];
+        CUDA_CHECK(cudaMemcpyAsync(dev_step_tok, host_tok_in, sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream));
+        const auto res = model::capture_or_replay(
+            graph_cache, k_steps1, static_cast<cudaStream_t>(stream), [&] {
+                nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), stream);
+                nn::Embedding{w_embed, nullptr, &gpu.paths, 1e-5f}.forward(
+                    c, dev_step_tok, 1, nn::Tensor<__nv_bfloat16>{dev_h1, 1, hidden});
+                kernels::head::pruned::argmax(dev_h1, 1, w_unembed, idx, dev_prop_tokens, pws,
+                                              c.stream, nullptr, 30.0f, nullptr);
+            });
+        SEPPIA_TEST_CHECK(res.status != model::GraphReplay::fallback);
+        CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+        int32_t got_tok = -1;
+        CUDA_CHECK(cudaMemcpy(&got_tok, dev_prop_tokens, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        SEPPIA_TEST_EQ(got_tok, chain[1]);
+    }
+
+    graph_cache.clear(stream);
+    CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
 }
 
 }  // namespace
@@ -346,5 +812,7 @@ int main(int argc, char** argv) {
         test_stacked_proj_group_equivalence(fast_mode, gpu);
         test_stacked_proj_group_q8_0_equivalence(gpu);
         test_mtp_q4_s8tc_draft_head_graph_parity(gpu);
+        test_dflash2_fused_tap_and_tree_compact_parity(gpu);
+        test_mtp_step_graph_no_slot_overwrite(gpu);
     });
 }

@@ -1,3 +1,4 @@
+#include "core/parse.h"
 #include "seppia/memory_plan.h"
 #include "seppia/vram.h"
 
@@ -881,7 +882,14 @@ int largest_context(std::size_t avail_bytes, const KvFormatFootprint& kvf,
 }
 
 MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapshot& host,
-                       const ModelFootprint& fp, const PlanRequest& req) {
+                       const ModelFootprint& fp, const PlanRequest& raw_req) {
+    PlanRequest req = raw_req;
+    if (!fp.supports_kv_grow) req.kv_grow = false;
+    if (req.ctx.mode == CtxMode::auto_fit && !req.kv_pool_tokens.has_value() &&
+        fp.max_position_embeddings > 0 && req.ctx.tokens > fp.max_position_embeddings) {
+        req.ctx.tokens = fp.max_position_embeddings;
+    }
+
     MemoryPlan plan{};
     plan.vision_mode = req.vision_mode;
 
@@ -909,6 +917,7 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
     }
 
     const DeviceSnapshot& primary = active_devices[0];
+    plan.mem_bw_gbps = primary.facts.mem_bw_gbps;
     const std::size_t primary_cap = req.vram_budget_bytes.value_or(0);
     const std::size_t pin_cap =
         vram::probe_host_budget(host.mem, host.pinned_bytes, host.pin_limit_bytes,
@@ -1162,14 +1171,22 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
     const std::size_t res_moe_avail = primary_usable_res - upfront_base_need;
     bool used_resident_path = try_full_resident_moe(active_devices, res_budgets, res_moe_avail, fp,
                                                     plan.expert_layers, res_cards);
+    const std::size_t min_pool_floor = vram::sat_add(
+        (req.is_max_batch_explicit && req.max_batch_slots > 1)
+            ? static_cast<std::size_t>(req.max_batch_slots - 1) * fp.bytes_per_slot_state
+            : std::size_t{0},
+        fp.has_slot_checkpoints ? fp.bytes_per_checkpoint : std::size_t{0});
     if (used_resident_path && req.kv_grow && is_fixed_ctx && !fp.moe_layers.empty()) {
         const int target_kv_pages = static_cast<int>(ceil_div_size(
             static_cast<std::size_t>(target_ctx_tokens), static_cast<std::size_t>(kvf.page_tokens)));
         const std::size_t need_full_kv = kv_bytes_for_pages(kvf, target_kv_pages);
+        const std::size_t need_full_kv_with_oh = vram::sat_add(
+            need_full_kv, kv_grow_overhead_bytes(need_full_kv, upfront_kv_bytes, kvf.vmm_rounding_bytes));
         const std::size_t res_non_kv = vram::sat_add(
             vram::sat_add(primary_static_bytes, scratch_and_graph), res_cards[0].expert_vram_bytes);
         const std::size_t res_kv_avail_now = vram::sat_sub(primary_usable_res, res_non_kv);
-        if (need_full_kv > res_kv_avail_now) {
+        const std::size_t res_kv_after_pool = vram::sat_sub(res_kv_avail_now, min_pool_floor);
+        if (need_full_kv_with_oh > res_kv_after_pool) {
             bool covered_by_elastic = false;
             if (!primary.is_unified_memory && moe_host_cap > 0) {
                 const std::size_t layer_vmm_oh = spilled_layer_vmm_overhead_bytes(fp);
@@ -1198,9 +1215,9 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                     cand_host = vram::sat_add(cand_host, layer_full_b);
                     cand_vmm_oh = vram::sat_add(cand_vmm_oh, layer_vmm_oh);
                     cand_reclaim = vram::sat_add(cand_reclaim, layer_reclaim_b);
-                    const std::size_t eff_kv_now = vram::sat_sub(res_kv_avail_now, cand_vmm_oh);
+                    const std::size_t eff_kv_now = vram::sat_sub(res_kv_after_pool, cand_vmm_oh);
                     const std::size_t eff_reclaim = align_down_size(cand_reclaim, k_vmm_gran_bytes);
-                    if (vram::sat_add(eff_kv_now, eff_reclaim) >= need_full_kv) {
+                    if (vram::sat_add(eff_kv_now, eff_reclaim) >= need_full_kv_with_oh) {
                         covered_by_elastic = true;
                         break;
                     }
@@ -1241,14 +1258,19 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
             return plan;
         }
         const std::size_t spill_moe_avail = primary_usable_spill - upfront_base_need;
-        const std::size_t min_kv_reclaim_bytes =
+        const std::size_t fixed_target_kv =
             (req.kv_grow && is_fixed_ctx)
-                ? vram::sat_sub(
-                      kv_bytes_for_pages(
-                          kvf, static_cast<int>(ceil_div_size(
-                                   static_cast<std::size_t>(target_ctx_tokens),
-                                   static_cast<std::size_t>(kvf.page_tokens)))),
-                      upfront_kv_bytes)
+                ? kv_bytes_for_pages(
+                      kvf, static_cast<int>(ceil_div_size(
+                               static_cast<std::size_t>(target_ctx_tokens),
+                               static_cast<std::size_t>(kvf.page_tokens))))
+                : std::size_t{0};
+        const std::size_t min_kv_reclaim_bytes =
+            (req.kv_grow && is_fixed_ctx && fixed_target_kv > upfront_kv_bytes)
+                ? vram::sat_add(
+                      fixed_target_kv - upfront_kv_bytes,
+                      kv_grow_overhead_bytes(fixed_target_kv, upfront_kv_bytes,
+                                             kvf.vmm_rounding_bytes))
                 : std::size_t{0};
         if (!place_spilled_moe(active_devices, spill_budgets, spill_moe_avail, moe_host_cap,
                                min_kv_reclaim_bytes, fp, req, eff_spill_mode, plan.expert_layers,
@@ -1303,6 +1325,7 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
     }
     plan.kv_elastic_reclaimable_bytes =
         req.kv_grow ? align_down_size(reclaimable_lru_bytes, k_vmm_gran_bytes) : 0;
+    plan.kv_vmm_rounding_bytes = req.kv_grow ? kvf.vmm_rounding_bytes : 0;
 
     const std::size_t primary_non_kv = vram::sat_add(
         vram::sat_add(primary_static_bytes, scratch_and_graph), plan.cards[0].expert_vram_bytes);
@@ -1327,26 +1350,30 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
             return plan;
         }
     } else {
-        plan.kv_initial_mapped_pages = plan.kv_floor_pages;
+        const std::size_t init_kv_bytes = kv_bytes_for_pages(kvf, plan.kv_floor_pages);
         if (is_fixed_ctx) {
             plan.fitted_ctx_tokens = target_ctx_tokens;
             plan.kv_reserved_pages = static_cast<int>(ceil_div_size(
                 static_cast<std::size_t>(plan.fitted_ctx_tokens), static_cast<std::size_t>(kvf.page_tokens)));
             const std::size_t need_kv = kv_bytes_for_pages(kvf, plan.kv_reserved_pages);
+            const std::size_t need_kv_with_oh = vram::sat_add(
+                need_kv, kv_grow_overhead_bytes(need_kv, init_kv_bytes, kvf.vmm_rounding_bytes));
             const std::size_t max_possible_kv =
                 vram::sat_sub(primary_usable,
                               vram::sat_add(vram::sat_add(primary_static_bytes, scratch_and_graph),
                                             min_moe_vram_bytes));
-            if (need_kv > primary_kv_avail_max || need_kv > max_possible_kv) {
+            if (need_kv_with_oh > primary_kv_avail_max || need_kv_with_oh > max_possible_kv) {
                 plan.reject_reason = "requested context (" + std::to_string(plan.fitted_ctx_tokens) +
-                                     " tokens, " + format_mib(need_kv) +
-                                     " MiB KV) exceeds primary VRAM + elastic MoE reclaim (" +
+                                     " tokens, " + format_mib(need_kv_with_oh) +
+                                     " MiB KV+headroom) exceeds primary VRAM + elastic MoE reclaim (" +
                                      format_mib(std::min(primary_kv_avail_max, max_possible_kv)) +
                                      " MiB)";
                 return plan;
             }
         } else {
-            plan.fitted_ctx_tokens = largest_context(primary_kv_avail_max, kvf, req.ctx.tokens);
+            const std::size_t auto_kv_budget = max_kv_bytes_for_grow_budget(
+                primary_kv_avail_max, init_kv_bytes, kvf.vmm_rounding_bytes);
+            plan.fitted_ctx_tokens = largest_context(auto_kv_budget, kvf, req.ctx.tokens);
             if (plan.fitted_ctx_tokens < k_min_ctx_tokens) {
                 plan.reject_reason = "insufficient VRAM to fit minimum 16-token context";
                 return plan;
@@ -1354,6 +1381,17 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
             plan.kv_reserved_pages = static_cast<int>(ceil_div_size(
                 static_cast<std::size_t>(plan.fitted_ctx_tokens), static_cast<std::size_t>(kvf.page_tokens)));
         }
+        int init_pages = std::min(plan.kv_floor_pages, plan.kv_reserved_pages);
+        const std::size_t steady_budget =
+            any_layer_spilled ? (primary_kv_avail_now / 8u) : (primary_kv_avail_now / 4u);
+        const int want_pages = std::min(
+            plan.kv_reserved_pages,
+            static_cast<int>(ceil_div_size(static_cast<std::size_t>(k_kv_grow_steady_tokens),
+                                           static_cast<std::size_t>(kvf.page_tokens))));
+        if (want_pages > init_pages && kv_bytes_for_pages(kvf, want_pages) <= steady_budget) {
+            init_pages = want_pages;
+        }
+        plan.kv_initial_mapped_pages = std::max(1, init_pages);
     }
 
     const std::size_t kv_reserved_bytes = kv_bytes_for_pages(kvf, plan.kv_reserved_pages);
@@ -1575,8 +1613,57 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                                       min_moe_vram_bytes));
     fill_max_startable_by_fmt(fp, avail_for_kv_all_fmts, target_ctx_tokens,
                               plan.max_startable_ctx_by_fmt);
+    const int fp_experts = fp.moe_layers.empty() ? 0 : fp.moe_layers[0].experts;
+    const ResidencySummary res =
+        summarize_residency(plan, static_cast<int>(fp.moe_layers.size()), fp_experts);
+    plan.resident_layers = res.resident_layers;
+    plan.total_layers = res.total_layers;
+    plan.resident_ratio = res.resident_ratio;
     plan.is_feasible = true;
     return plan;
+}
+
+ResidencySummary summarize_residency(const MemoryPlan& plan, int total_layers,
+                                     int experts_per_layer) noexcept {
+    ResidencySummary out{};
+    const int moe_layers = static_cast<int>(plan.expert_layers.size());
+    out.total_layers = total_layers > 0 ? total_layers : moe_layers;
+    out.is_spilled = plan.has_spilled_experts;
+    if (!plan.has_spilled_experts || plan.expert_layers.empty()) {
+        out.resident_ratio = 1.0;
+        out.resident_layers = out.total_layers;
+        return out;
+    }
+
+    std::size_t vram_slots = 0;
+    std::size_t total_slots = 0;
+    for (const LayerExpertPlan& lp : plan.expert_layers) {
+        const std::size_t v =
+            static_cast<std::size_t>(std::max(0, lp.primary_vram_slots)) +
+            static_cast<std::size_t>(std::max(0, lp.peer_vram_slots));
+        const std::size_t off =
+            static_cast<std::size_t>(std::max(0, lp.ram_slots)) +
+            static_cast<std::size_t>(std::max(0, lp.nvme_slots));
+        const std::size_t layer_total =
+            (experts_per_layer > 0) ? static_cast<std::size_t>(experts_per_layer) : (v + off);
+        vram_slots += std::min(v, layer_total);
+        total_slots += std::max(v, layer_total);
+    }
+    out.resident_ratio =
+        total_slots > 0
+            ? std::clamp(static_cast<double>(vram_slots) / static_cast<double>(total_slots), 0.0,
+                         1.0)
+            : 0.0;
+
+    const int dense_layers = std::max(0, out.total_layers - moe_layers);
+    const int accounted_moe = std::min(out.total_layers, moe_layers);
+    const double eff_layers =
+        static_cast<double>(dense_layers) +
+        out.resident_ratio * static_cast<double>(accounted_moe);
+    int rounded = static_cast<int>(std::lround(eff_layers));
+    if (out.total_layers > 0) rounded = std::clamp(rounded, 0, out.total_layers - 1);
+    out.resident_layers = rounded;
+    return out;
 }
 
 std::string format_plan(const MemoryPlan& plan, bool as_json) {
@@ -1590,6 +1677,10 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
         j["dense_fp8_repack_bytes"] = plan.dense_fp8_repack_bytes;
         j["vision_mode"] = name_of(plan.vision_mode);
         j["fitted_ctx_tokens"] = plan.fitted_ctx_tokens;
+        j["mem_bw_gbps"] = plan.mem_bw_gbps;
+        j["resident_layers"] = plan.resident_layers;
+        j["total_layers"] = plan.total_layers;
+        j["resident_ratio"] = plan.resident_ratio;
         j["expert_ram_bytes"] = plan.expert_ram_bytes;
         j["expert_mmap_bytes"] = plan.expert_mmap_bytes;
         j["expert_disjoint_host_bytes"] = plan.expert_disjoint_host_bytes;
@@ -1607,6 +1698,18 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
         j["resolved_spill_mode"] = name_of(plan.resolved_spill_mode);
         j["has_spilled_experts"] = plan.has_spilled_experts;
         j["spill_mode_fallback_reason"] = plan.spill_mode_fallback_reason;
+
+        if (plan.spec_plan.has_value()) {
+            const SpecPlanSummary& sp = *plan.spec_plan;
+            j["spec"] = {
+                {"kind", std::string(draft::name_of(sp.kind))},
+                {"is_auto", sp.is_auto},
+                {"max_verify_nodes", sp.max_verify_nodes},
+                {"initial_mtp_depth", sp.initial_mtp_depth},
+                {"drafter_format", std::string(weights::name_of(sp.drafter_format))},
+                {"summary", sp.label},
+            };
+        }
 
         nlohmann::ordered_json cards = nlohmann::ordered_json::array();
         for (const CardAllocation& c : plan.cards) {
@@ -1665,6 +1768,32 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
         }
     }
     out += "\n";
+    if (plan.total_layers > 0) {
+        out += "  residency: ";
+        if (plan.has_spilled_experts) {
+            char pct_buf[32];
+            std::snprintf(pct_buf, sizeof(pct_buf), "%.1f%%", plan.resident_ratio * 100.0);
+            out += "spilled (" + std::to_string(plan.resident_layers) + "/" +
+                   std::to_string(plan.total_layers) + " VRAM, " + pct_buf + ")";
+        } else {
+            out += "resident (" + std::to_string(plan.resident_layers) + "/" +
+                   std::to_string(plan.total_layers) + ")";
+        }
+        if (plan.is_embed_host) out += ", embed_host=on";
+        out += "\n";
+    }
+    if (plan.spec_plan.has_value()) {
+        const SpecPlanSummary& sp = *plan.spec_plan;
+        out += "  spec: ";
+        if (!sp.label.empty()) {
+            out += parse::normalize_display_glyphs(sp.label, false);
+        } else if (sp.kind == draft::Kind::none) {
+            out += sp.is_auto ? "off" : "off (user)";
+        } else {
+            out += std::string(draft::name_of(sp.kind));
+        }
+        out += "\n";
+    }
     out += "  host_ram: expert_pinned=" + format_gib(plan.expert_ram_bytes) + " GiB";
     if (plan.expert_mmap_bytes > 0) {
         out += ", expert_mmap=" + format_gib(plan.expert_mmap_bytes) +
@@ -1676,7 +1805,9 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
                std::string(name_of(plan.resolved_ple_io)) + ")";
     }
     out += "\n";
-    for (const CardAllocation& c : plan.cards) {
+    const std::string bw_str = format_bandwidth(plan.mem_bw_gbps);
+    for (std::size_t idx = 0; idx < plan.cards.size(); ++idx) {
+        const CardAllocation& c = plan.cards[idx];
         out += "  gpu[" + std::to_string(c.device_id) + "]: static=" +
                format_gib(c.static_weights_bytes) + " GiB, experts=" +
                format_gib(c.expert_vram_bytes) + " GiB (" + std::to_string(c.expert_slots_total) +
@@ -1684,7 +1815,9 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
                " MiB (res=" + format_mib(c.kv_reserved_bytes) + " MiB), scratch=" +
                format_mib(c.scratch_and_graph_bytes) + " MiB, floor=" +
                format_mib(c.vram_floor_bytes) + " MiB, est_free=" +
-               format_gib(c.estimated_free_vram_bytes) + " GiB\n";
+               format_gib(c.estimated_free_vram_bytes) + " GiB";
+        if (idx == 0 && !bw_str.empty()) out += ", bw=" + bw_str;
+        out += "\n";
     }
     return out;
 }

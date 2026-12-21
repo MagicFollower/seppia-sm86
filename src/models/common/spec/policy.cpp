@@ -15,7 +15,7 @@ constexpr double k_base_prior_samples = 1.0;
 constexpr int k_probe_rounds = 1;
 constexpr int64_t k_stale_rounds = 64;
 constexpr double k_chance_decay = 0.98;
-constexpr double k_chance_prior_trials = 10.0;
+constexpr double k_chance_prior_trials = 8.0;
 constexpr float k_cascade_min_depth7_prob = 0.35f;
 constexpr double k_cascade_pass2_cost_frac = 0.05;
 constexpr double k_cascade_optimistic_gain = 4.2;
@@ -67,6 +67,9 @@ constexpr std::array<double, DraftPolicy::k_batch_tree_slots> k_tree_accept_prio
 
 constexpr std::array<float, DraftPolicy::k_chance_bins - 1> k_chance_edges = {
     0.30f, 0.50f, 0.70f, 0.80f, 0.90f, 0.95f, 0.98f, 0.995f};
+
+constexpr std::array<double, DraftPolicy::k_chance_bins> k_chance_bin_priors = {
+    0.15, 0.40, 0.60, 0.75, 0.85, 0.925, 0.965, 0.9875, 0.9975};
 
 struct StepCandidate {
     int16_t slot_index = 0;
@@ -243,10 +246,13 @@ void DraftPolicy::reset() noexcept {
     base_cost_.fill(0.0);
     base_samples_.fill(0.0);
     seen_round_.fill(0);
-    chance_ok_.fill(0.0);
-    chance_trials_.fill(0.0);
+    for (auto& row : chance_ok_) row.fill(0.0);
+    for (auto& row : chance_trials_) row.fill(0.0);
+    chain_step_ms_ = 0.0;
     tree_accept_ema_ = k_tree_accept_prior;
     tree_accept_samples_.fill(0.0);
+    batch_low_breakeven_streak_ = 0;
+    batch_plain_cooldown_rounds_ = 0;
 }
 
 int DraftPolicy::chance_bin(float prob) noexcept {
@@ -257,12 +263,31 @@ int DraftPolicy::chance_bin(float prob) noexcept {
     return bin;
 }
 
-double DraftPolicy::chance_rate(float prob) const noexcept {
-    const int bin = chance_bin(prob);
-    const auto bi = static_cast<std::size_t>(bin);
-    const double clamped = std::clamp(static_cast<double>(prob), 0.0, 1.0);
-    return (chance_ok_[bi] + k_chance_prior_trials * clamped) /
-           (chance_trials_[bi] + k_chance_prior_trials);
+double DraftPolicy::chain_chance_rate(int depth, float prob) const noexcept {
+    const float clamped_f = std::isfinite(prob) ? std::clamp(prob, 0.0f, 1.0f) : 0.0f;
+    const std::size_t bucket = (depth > 0) ? 1u : 0u;
+    const auto bi = static_cast<std::size_t>(chance_bin(clamped_f));
+    return (chance_ok_[bucket][bi] + k_chance_prior_trials * static_cast<double>(clamped_f)) /
+           (chance_trials_[bucket][bi] + k_chance_prior_trials);
+}
+
+double DraftPolicy::best_chained_rate() const noexcept {
+    double total_trials = 0.0;
+    double best_obs = 0.0;
+    for (int b = 0; b < k_chance_bins; ++b) {
+        const auto bi = static_cast<std::size_t>(b);
+        if (chance_trials_[1][bi] > 0.0) {
+            total_trials += chance_trials_[1][bi];
+            const double rate =
+                (chance_ok_[1][bi] + k_chance_prior_trials * k_chance_bin_priors[bi]) /
+                (chance_trials_[1][bi] + k_chance_prior_trials);
+            best_obs = std::max(best_obs, rate);
+        }
+    }
+    const double prior_rate = k_chance_bin_priors[k_chance_bins - 1];
+    if (total_trials <= 0.0) return prior_rate;
+    const double prior_weight = std::max(0.0, k_chance_prior_trials - total_trials);
+    return (total_trials * best_obs + prior_weight * prior_rate) / (total_trials + prior_weight);
 }
 
 bool DraftPolicy::is_recent(int rows) const noexcept {
@@ -363,8 +388,12 @@ int DraftPolicy::choose_solo_tree_rows(float exp_tokens_5, float exp_tokens_8,
 
 int DraftPolicy::choose_batch_tree_nodes(int active_slots, int max_nodes,
                                          bool deterministic) const noexcept {
-    const int cap = std::min(max_nodes, k_max_batch_tree_nodes);
-    if (active_slots < 2 || cap <= k_min_batch_tree_nodes) return cap;
+    if (!deterministic && is_batch_spec_paused()) return 0;
+    const int slot_node_cap =
+        (active_slots >= 5) ? 4 : (active_slots == 4 ? 6 : k_max_batch_tree_nodes);
+    const int cap = std::min({max_nodes, k_max_batch_tree_nodes, slot_node_cap});
+    if (active_slots < 2 || cap < k_min_batch_tree_nodes) return 0;
+    if (cap <= k_min_batch_tree_nodes) return cap;
 
     std::array<int, 4> cands{};
     std::array<int, 4> buckets{};
@@ -382,7 +411,9 @@ int DraftPolicy::choose_batch_tree_nodes(int active_slots, int max_nodes,
     }
     if (cand_count <= 1) return cand_count == 1 ? cands[0] : cap;
 
+    constexpr double k_c4_promote_hysteresis = 1.03;
     if (deterministic) {
+        if (active_slots >= 4) return k_min_batch_tree_nodes;
         int best_k = cands[static_cast<std::size_t>(cand_count - 1)];
         double best_rate = -1.0;
         for (int i = 0; i < cand_count; ++i) {
@@ -390,8 +421,7 @@ int DraftPolicy::choose_batch_tree_nodes(int active_slots, int max_nodes,
             const int b = buckets[static_cast<std::size_t>(i)];
             const double acc =
                 k_tree_accept_prior[static_cast<std::size_t>(k - k_min_batch_tree_nodes)];
-            const double rate =
-                (1.0 + acc) / std::max(1e-6, scaled_prior_shape(b));
+            const double rate = (1.0 + acc) / std::max(1e-6, scaled_prior_shape(b));
             if (rate > best_rate) {
                 best_rate = rate;
                 best_k = k;
@@ -404,7 +434,7 @@ int DraftPolicy::choose_batch_tree_nodes(int active_slots, int max_nodes,
     double min_probe_samples = k_tree_probe_samples;
     for (int i = 0; i < cand_count; ++i) {
         const int k = cands[static_cast<std::size_t>(i)];
-        if (k < 5) continue;
+        if (active_slots < 4 && k < 5) continue;
         const auto ti = static_cast<std::size_t>(k - k_min_batch_tree_nodes);
         const int b = buckets[static_cast<std::size_t>(i)];
         if (tree_accept_samples_[ti] < min_probe_samples) {
@@ -416,8 +446,9 @@ int DraftPolicy::choose_batch_tree_nodes(int active_slots, int max_nodes,
     }
     if (probe_k > 0) return probe_k;
 
-    int best_k = cands[static_cast<std::size_t>(cand_count - 1)];
+    int best_k = cands[0];
     double best_rate = -1.0;
+    double k4_rate = -1.0;
     double prev_acc = 0.0;
     for (int i = 0; i < cand_count; ++i) {
         const int k = cands[static_cast<std::size_t>(i)];
@@ -426,7 +457,12 @@ int DraftPolicy::choose_batch_tree_nodes(int active_slots, int max_nodes,
         const double acc = std::max(prev_acc, tree_accept_ema_[ti]);
         prev_acc = acc;
         const double rate = (1.0 + acc) / cost_ms(b);
-        if (rate > best_rate) {
+        if (k == k_min_batch_tree_nodes) k4_rate = rate;
+        const bool beats =
+            (active_slots >= 4 && k > k_min_batch_tree_nodes && k4_rate > 0.0)
+                ? (rate > std::max(best_rate, k4_rate * k_c4_promote_hysteresis))
+                : (rate > best_rate);
+        if (beats) {
             best_rate = rate;
             best_k = k;
         }
@@ -462,6 +498,34 @@ bool DraftPolicy::should_commit_solo_cascade(float exp_tokens_8, float exp_token
            static_cast<double>(exp_tokens_8) * cb;
 }
 
+bool DraftPolicy::should_continue_chain(int cur_depth, int max_depth, int cur_verify_rows,
+                                        int next_verify_rows, double exp_tokens, double run_prob,
+                                        double spent_draft_ms, bool deterministic) const noexcept {
+    if (cur_depth <= 0 || cur_depth >= max_depth || !std::isfinite(exp_tokens) ||
+        exp_tokens <= 0.0 || !std::isfinite(run_prob) || run_prob < 0.05) {
+        return false;
+    }
+    double c_cur = 0.0;
+    double c_next = 0.0;
+    if (deterministic) {
+        const double unit_step = k_prior_chain_step_frac * scaled_prior_shape(1);
+        const double det_spent = static_cast<double>(cur_depth) * unit_step;
+        c_cur = scaled_prior_shape(cur_verify_rows) + det_spent;
+        c_next = scaled_prior_shape(next_verify_rows) + det_spent + unit_step;
+    } else {
+        if (is_unmeasured(next_verify_rows) && run_prob >= 0.45) return true;
+        const double spent =
+            (std::isfinite(spent_draft_ms) && spent_draft_ms > 0.0) ? spent_draft_ms : 0.0;
+        const double step_ms =
+            (chain_step_ms_ > 0.0) ? chain_step_ms_ : (k_prior_chain_step_frac * cost_ms(1));
+        c_cur = cost_ms(cur_verify_rows) + spent;
+        c_next = cost_ms(next_verify_rows) + spent + step_ms;
+    }
+    const double r_cur = exp_tokens / std::max(c_cur, 1e-3);
+    const double r_next = (exp_tokens + run_prob * best_chained_rate()) / std::max(c_next, 1e-3);
+    return r_next > r_cur * 1.01;
+}
+
 void DraftPolicy::observe_cost(int rows, double round_ms) noexcept {
     if (!std::isfinite(round_ms) || round_ms <= 0.0) return;
     const int clamped = std::clamp(rows, 1, k_max_rows);
@@ -483,16 +547,27 @@ void DraftPolicy::observe_cost(int rows, double round_ms) noexcept {
     seen_round_[idx] = round_count_;
 }
 
-void DraftPolicy::observe_chances(std::span<const float> step_probs,
-                                  int accepted_drafts) noexcept {
+void DraftPolicy::observe_chain(std::span<const float> step_probs, int accepted_drafts,
+                                double draft_step_ms) noexcept {
     const int n = static_cast<int>(step_probs.size());
     if (n <= 0) return;
     const int clamped_acc = std::clamp(accepted_drafts, 0, n);
     const int tested = std::min(n, clamped_acc + 1);
     for (int i = 0; i < tested; ++i) {
-        const auto bi = static_cast<std::size_t>(chance_bin(step_probs[static_cast<std::size_t>(i)]));
-        chance_ok_[bi] = k_chance_decay * chance_ok_[bi] + (i < clamped_acc ? 1.0 : 0.0);
-        chance_trials_[bi] = k_chance_decay * chance_trials_[bi] + 1.0;
+        const float p = step_probs[static_cast<std::size_t>(i)];
+        if (!std::isfinite(p)) continue;
+        const float clamped_p = std::clamp(p, 0.0f, 1.0f);
+        const std::size_t bucket = (i > 0) ? 1u : 0u;
+        const auto bi = static_cast<std::size_t>(chance_bin(clamped_p));
+        chance_ok_[bucket][bi] =
+            k_chance_decay * chance_ok_[bucket][bi] + (i < clamped_acc ? 1.0 : 0.0);
+        chance_trials_[bucket][bi] = k_chance_decay * chance_trials_[bucket][bi] + 1.0;
+    }
+    if (std::isfinite(draft_step_ms) && draft_step_ms > 0.0) {
+        chain_step_ms_ = (chain_step_ms_ > 0.0)
+                             ? ((1.0 - k_cost_alpha) * chain_step_ms_ +
+                                k_cost_alpha * draft_step_ms)
+                             : draft_step_ms;
     }
 }
 
@@ -510,6 +585,33 @@ void DraftPolicy::observe_batch_tree_accept(int tree_nodes,
         std::max(k_tree_accept_alpha, 1.0 / (k_tree_accept_prior_weight + samples + 1.0));
     tree_accept_ema_[ti] = (1.0 - weight) * tree_accept_ema_[ti] + weight * clamped;
     tree_accept_samples_[ti] = samples + 1.0;
+}
+
+void DraftPolicy::observe_batch_spec_round(int active_slots, int committed_tokens,
+                                           double round_ms) noexcept {
+    if (active_slots < 2 || committed_tokens < active_slots || !std::isfinite(round_ms) ||
+        round_ms <= 0.0) {
+        return;
+    }
+    if (scale_ms_ <= 0.0) return;
+    const double spec_rate = static_cast<double>(committed_tokens) / round_ms;
+    const double plain_rate = static_cast<double>(active_slots) / cost_ms(active_slots);
+    if (spec_rate < plain_rate * k_batch_breakeven_margin) {
+        ++batch_low_breakeven_streak_;
+        if (batch_low_breakeven_streak_ >= k_batch_breakeven_streak) {
+            batch_plain_cooldown_rounds_ = k_batch_breakeven_cooldown;
+            batch_low_breakeven_streak_ = 0;
+        }
+    } else {
+        batch_low_breakeven_streak_ = 0;
+    }
+}
+
+void DraftPolicy::observe_batch_plain_round(int active_slots, double round_ms) noexcept {
+    if (active_slots >= 1 && std::isfinite(round_ms) && round_ms > 0.0) {
+        observe_cost(active_slots, round_ms);
+    }
+    if (batch_plain_cooldown_rounds_ > 0) --batch_plain_cooldown_rounds_;
 }
 
 void DraftPolicy::observe_spill_miss_rate(float miss_frac_ema) noexcept {

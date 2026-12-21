@@ -17,6 +17,7 @@
 #include "models/common/dflash2.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
+#include "models/common/spec/auto_budget.h"
 #include "models/common/spec/policy.h"
 #include "models/deepseek/deepseek.h"
 #include "models/inkling2/inkling2.h"
@@ -145,7 +146,9 @@ gpu::MemoryPlan plan_engine_memory(const Options& options, bool enable_spec,
         build_footprint_probe_input(resolved, detected, wants_drafter);
     probe_in.facts = devices[0].facts;
     const gpu::ModelFootprint footprint = models::probe_footprint(detected, probe_in);
-    gpu::PlanRequest req = build_plan_request(resolved, wants_drafter);
+    const bool eff_drafter =
+        wants_drafter && has_attachable_drafter(resolved, detected, probe_in, footprint);
+    gpu::PlanRequest req = build_plan_request(resolved, eff_drafter);
     if (req.kv_grow && !cuda::vmm_supported(options.device_index)) req.kv_grow = false;
 
     const gpu::MemoryPlan plan = gpu::plan_memory(devices, host, footprint, req);
@@ -261,20 +264,6 @@ class LiveEngine final : public Engine {
                                       dflash2::is_dflash2_checkpoint(*draft_settings.weights_path);
         const draft::Kind drafter_kind =
             resolve_drafter_kind(resolved, *runtime_, shared_weights, draft_settings, has_dflash2_path);
-        if (resolved.options.overrides.draft.has_value()) {
-            draft_settings.weight_format = *resolved.options.overrides.draft;
-        } else if (drafter_kind == draft::Kind::dflash2 ||
-                   (drafter_kind == draft::Kind::hybrid && has_dflash2_path)) {
-            draft_settings.weight_format =
-                (resolved.profile.precision.dense == weights::DenseFormat::bf16)
-                    ? weights::DenseFormat::bf16
-                    : weights::DenseFormat::int8;
-        } else {
-            draft_settings.weight_format =
-                (resolved.profile.precision.dense == weights::DenseFormat::int8)
-                    ? weights::DenseFormat::int8
-                    : weights::DenseFormat::bf16;
-        }
         const int draft_ctx = plan.fitted_ctx_tokens;
         std::size_t draft_reserve_bytes = runtime_->finalize_reserve_bytes();
         if (!plan.cards.empty()) {
@@ -284,6 +273,61 @@ class LiveEngine final : public Engine {
             draft_reserve_bytes += runtime_->kv_bytes_for(draft_ctx);
         }
         draft_settings.vram_reserve_bytes = draft_reserve_bytes;
+
+        const gpu::ResidencySummary residency =
+            gpu::summarize_residency(plan, cfg.model.num_layers, cfg.model.experts);
+        const std::size_t avail_vram = vram::usable_bytes(-1, 0, 0);
+        const std::size_t vram_headroom =
+            avail_vram > draft_reserve_bytes ? (avail_vram - draft_reserve_bytes) : std::size_t{0};
+        const bool is_dflash2_selected =
+            drafter_kind == draft::Kind::dflash2 ||
+            (drafter_kind == draft::Kind::hybrid && has_dflash2_path);
+        const weights::DenseFormat preferred_fmt =
+            (resolved.profile.precision.dense == weights::DenseFormat::bf16)
+                ? weights::DenseFormat::bf16
+                : weights::DenseFormat::int8;
+
+        std::string auto_probe_warning;
+        const AutoSpecContext spec_ctx{
+            .facts = facts,
+            .model = cfg.model,
+            .residency = residency,
+            .drafter_kind = drafter_kind,
+            .dflash2_path = draft_settings.weights_path,
+            .has_dflash2_path = has_dflash2_path,
+            .is_spill_active =
+                plan.has_spilled_experts || runtime_->batch_spec().has_offloaded_experts,
+            .avail_vram_bytes = avail_vram,
+            .vram_headroom_bytes = vram_headroom,
+            .draft_ctx_tokens = draft_ctx,
+            .probe_warning = &auto_probe_warning,
+        };
+        const draft::AutoSpecPlan auto_plan = plan_auto_spec(resolved, plan, spec_ctx);
+        if (!auto_probe_warning.empty()) {
+            perf::state().note("dflash2_auto_quant_probe_failed", auto_probe_warning.c_str());
+            log::warn("dflash2: " + auto_probe_warning);
+        }
+        draft_settings.max_verify_nodes = auto_plan.max_verify_nodes;
+        draft_settings.initial_mtp_depth = auto_plan.initial_mtp_depth;
+
+        if (resolved.options.overrides.draft.has_value()) {
+            draft_settings.weight_format = *resolved.options.overrides.draft;
+            draft_settings.weight_format_explicit = true;
+        } else if (is_dflash2_selected) {
+            if (auto_plan.drafter_format != preferred_fmt) {
+                const std::string_view fn = weights::name_of(auto_plan.drafter_format);
+                const std::string note_msg =
+                    "auto-selected " + std::string(fn) + " drafter weights for VRAM budget";
+                perf::state().note("dflash2_auto_quant", note_msg.c_str());
+                log::info("dflash2: " + note_msg);
+            }
+            draft_settings.weight_format = auto_plan.drafter_format;
+        } else {
+            draft_settings.weight_format =
+                (resolved.profile.precision.dense == weights::DenseFormat::int8)
+                    ? weights::DenseFormat::int8
+                    : weights::DenseFormat::bf16;
+        }
         if (drafter_kind != draft::Kind::none) {
             log::progress("load", "done=0 total=0 label=" +
                                       std::string(draft::name_of(drafter_kind)) + " drafter");
@@ -322,6 +366,13 @@ class LiveEngine final : public Engine {
             .kv_grow = cfg.kv_grow,
             .use_multi_slot_spec = resolved.options.use_multi_slot_spec,
             .kv_initial_mapped_pages = plan.kv_initial_mapped_pages,
+            .kv_elastic_reclaimable_bytes = plan.kv_elastic_reclaimable_bytes,
+            .kv_grow_overhead_bytes =
+                (cfg.kv_grow && !plan.cards.empty())
+                    ? gpu::kv_grow_overhead_bytes(plan.cards[0].kv_reserved_bytes,
+                                                  plan.cards[0].kv_initial_mapped_bytes,
+                                                  plan.kv_vmm_rounding_bytes)
+                    : std::size_t{0},
         };
         const std::size_t finalize_reserve = runtime_->finalize_reserve_bytes();
         const plan::PoolPlanResult plan_res =
@@ -407,8 +458,12 @@ class LiveEngine final : public Engine {
             store_ = tier::make(tier_settings, fp, full_snapshot_bytes);
         }
 
+        const int rt_chunk = runtime_->effective_prefill_chunk_tokens();
+        const int eff_prefill_chunk =
+            rt_chunk > 0 ? std::min(resolved.profile.prefill_chunk_tokens, rt_chunk)
+                         : resolved.profile.prefill_chunk_tokens;
         engine::LoopConfig loop_cfg{};
-        loop_cfg.prefill_chunk_tokens = resolved.profile.prefill_chunk_tokens;
+        loop_cfg.prefill_chunk_tokens = eff_prefill_chunk;
         loop_cfg.min_park_tokens = resolved.options.tier.min_park_tokens;
         loop_cfg.itl_target_ms = resolved.options.itl_target_ms;
         loop_cfg.use_multi_slot_spec = resolved.options.use_multi_slot_spec;
@@ -581,7 +636,9 @@ class LiveEngine final : public Engine {
         st.model_id = model_id_;
         st.gpu_name = std::string(facts.name.data());
         st.gpu_cc = facts.cc();
+        st.gpu_has_sm120a = facts.has_block_scaled_mma;
         st.gpu_sms = facts.sms;
+        st.mem_bw_gbps = facts.mem_bw_gbps;
         st.vram_used_bytes = total_bytes - free_bytes;
         st.vram_total_bytes = total_bytes;
         st.ready_s = seconds_since(t_start);
@@ -590,6 +647,9 @@ class LiveEngine final : public Engine {
             st.precision_name.append(" head=exl3");
         }
         st.dense_summary = weights::summarize(resolved_policy);
+        st.resident_layers = residency.resident_layers;
+        st.total_layers = residency.total_layers;
+        st.embed_on_host = plan.is_embed_host;
         st.kv_format = kv_format_;
         st.kv_bytes = bspec.kv_page_bytes > 0
                           ? static_cast<std::size_t>(std::max(0, bspec.mapped_kv_pages)) *
@@ -597,13 +657,16 @@ class LiveEngine final : public Engine {
                           : runtime_->kv_bytes_for(runtime_->max_ctx_tokens());
         st.max_ctx_tokens = runtime_->max_ctx_tokens();
         st.used_ctx_tokens = 0;
-        st.prefill_chunk_tokens = resolved.profile.prefill_chunk_tokens;
+        st.prefill_chunk_tokens = eff_prefill_chunk;
         st.active_slots = 0;
         st.max_slots = bspec.max_slots;
         st.preemptions = 0;
         st.drafter = drafter_ ? drafter_->kind() : draft::Kind::none;
+        st.drafter_is_auto = auto_plan.is_auto;
         if (drafter_) {
-            st.drafter_label = std::string(drafter_->display_name());
+            st.drafter_label = !auto_plan.summary_label.empty()
+                                   ? auto_plan.summary_label
+                                   : std::string(drafter_->display_name());
             st.drafter_workspace_bytes = drafter_->workspace_bytes();
         }
         st.drafter_min_confidence = resolved.options.drafter.min_confidence;
@@ -753,11 +816,27 @@ class LiveEngine final : public Engine {
             out.batch_size_max = std::max(1, ls.max_slots);
             out.used_ctx_tokens = ls.used_ctx_tokens;
             out.preemptions = ls.preemptions;
+            out.live_prefill_tok_s = ls.live_prefill_tok_s;
+            out.live_decode_tok_s = ls.live_decode_tok_s;
+            out.moe_cache_live_slots = ls.moe_cache_live_slots;
+            out.moe_cache_max_slots = ls.moe_cache_max_slots;
+            out.kv_mapped_pages = ls.kv.mapped_pages;
+            out.kv_reserved_pages = ls.kv.reserved_max_pages;
+            if (ls.kv_vmm_reserved_bytes > 0) {
+                out.kv_vmm_committed_bytes = ls.kv_vmm_committed_bytes;
+                out.kv_vmm_reserved_bytes = ls.kv_vmm_reserved_bytes;
+            }
         }
         if (runtime_) {
             const models::BatchSpec bs = runtime_->batch_spec();
             out.kv_bytes = static_cast<std::size_t>(std::max(0, bs.mapped_kv_pages)) *
                            bs.kv_page_bytes;
+            const int rt_chunk = runtime_->effective_prefill_chunk_tokens();
+            if (rt_chunk > 0) {
+                out.prefill_chunk_tokens =
+                    out.prefill_chunk_tokens > 0 ? std::min(out.prefill_chunk_tokens, rt_chunk)
+                                                 : rt_chunk;
+            }
         }
         if (store_) out.parking = store_->stats();
         out.perf_gates = snapshot_perf_gates();

@@ -5,9 +5,13 @@
 #include "test_support.h"
 
 #include <array>
+#include <barrier>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <limits>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -293,53 +297,171 @@ void test_draft_policy_evict_cascade_and_online_knapsack() {
 }
 
 void test_draft_policy_batch_tree_nodes() {
+    SEPPIA_TEST_EQ(batch_tree_nodes(4, 32, 7, false), 6);
+    SEPPIA_TEST_EQ(batch_tree_nodes(4, 32, 7, true), 5);
+    SEPPIA_TEST_EQ(batch_tree_nodes(5, 32, 7, false), 4);
+    SEPPIA_TEST_EQ(batch_tree_nodes(8, 32, 7, false), 4);
+    SEPPIA_TEST_EQ(batch_tree_nodes(9, 48, 7, false), 0);
+
     draft::DraftPolicy cold(false);
     SEPPIA_TEST_EQ(cold.choose_batch_tree_nodes(8, 4), 4);
     SEPPIA_TEST_EQ(cold.choose_batch_tree_nodes(8, 4, true), 4);
-    const int det_c4 = cold.choose_batch_tree_nodes(4, 8, true);
-    SEPPIA_TEST_CHECK(det_c4 >= 4 && det_c4 <= 8);
+    SEPPIA_TEST_EQ(cold.choose_batch_tree_nodes(5, 8, true), 4);
+    SEPPIA_TEST_EQ(cold.choose_batch_tree_nodes(4, 8, true), 4);
 
     std::array<int, 6> probed{};
     for (int i = 0; i < 6; ++i) {
         const int k = cold.choose_batch_tree_nodes(4, 8);
         probed[static_cast<std::size_t>(i)] = k;
         cold.observe_cost(4 * k, 12.0 + 0.1 * static_cast<double>(k));
-        cold.observe_batch_tree_accept(k, k == 5 ? 1.78 : (k == 6 ? 1.98 : 2.15));
+        cold.observe_batch_tree_accept(k, k == 4 ? 1.50 : (k == 5 ? 1.78 : 1.98));
     }
-    SEPPIA_TEST_EQ(probed[0], 5);
-    SEPPIA_TEST_EQ(probed[1], 6);
-    SEPPIA_TEST_EQ(probed[2], 8);
-    SEPPIA_TEST_EQ(probed[3], 5);
-    SEPPIA_TEST_EQ(probed[4], 6);
-    SEPPIA_TEST_EQ(probed[5], 8);
+    SEPPIA_TEST_EQ(probed[0], 4);
+    SEPPIA_TEST_EQ(probed[1], 5);
+    SEPPIA_TEST_EQ(probed[2], 6);
+    SEPPIA_TEST_EQ(probed[3], 4);
+    SEPPIA_TEST_EQ(probed[4], 5);
+    SEPPIA_TEST_EQ(probed[5], 6);
 
     draft::DraftPolicy steep(false);
     for (int i = 0; i < 6; ++i) {
-        steep.observe_cost(16, 14.5);
-        steep.observe_cost(20, 16.0);
-        steep.observe_cost(24, 17.8);
-        steep.observe_cost(32, 20.0);
-        steep.observe_batch_tree_accept(5, 1.78);
-        steep.observe_batch_tree_accept(6, 1.98);
-        steep.observe_batch_tree_accept(8, 2.15);
+        steep.observe_cost(16, 12.0);
+        steep.observe_cost(20, 15.5);
+        steep.observe_cost(24, 18.0);
+        steep.observe_batch_tree_accept(4, 1.50);
+        steep.observe_batch_tree_accept(5, 1.65);
+        steep.observe_batch_tree_accept(6, 1.78);
     }
-    const int steep_pick = steep.choose_batch_tree_nodes(4, 8);
-    SEPPIA_TEST_CHECK(steep_pick == 5 || steep_pick == 6);
+    SEPPIA_TEST_EQ(steep.choose_batch_tree_nodes(4, 8), 4);
     SEPPIA_TEST_EQ(steep.choose_batch_tree_nodes(8, 4), 4);
 
     draft::DraftPolicy flat(false);
     for (int i = 0; i < 6; ++i) {
         flat.observe_cost(16, 12.0);
-        flat.observe_cost(20, 12.5);
-        flat.observe_cost(24, 12.8);
-        flat.observe_cost(32, 13.125);
-        flat.observe_batch_tree_accept(5, 1.78);
-        flat.observe_batch_tree_accept(6, 1.98);
-        flat.observe_batch_tree_accept(8, 2.15);
+        flat.observe_cost(20, 12.3);
+        flat.observe_cost(24, 12.6);
+        flat.observe_batch_tree_accept(4, 1.50);
+        flat.observe_batch_tree_accept(5, 1.85);
+        flat.observe_batch_tree_accept(6, 2.25);
     }
-    SEPPIA_TEST_EQ(flat.choose_batch_tree_nodes(4, 8), 8);
+    SEPPIA_TEST_EQ(flat.choose_batch_tree_nodes(4, 8), 6);
     SEPPIA_TEST_EQ(flat.choose_batch_tree_nodes(8, 4), 4);
-    SEPPIA_TEST_EQ(flat.choose_batch_tree_nodes(4, 8, true), det_c4);
+    SEPPIA_TEST_EQ(flat.choose_batch_tree_nodes(4, 8, true), 4);
+}
+
+void test_draft_policy_live_breakeven_and_mt() {
+    draft::DraftPolicy p(false);
+    for (int i = 0; i < 4; ++i) p.observe_batch_plain_round(4, 10.0);
+    SEPPIA_TEST_CHECK(!p.is_batch_spec_paused());
+
+    p.observe_batch_spec_round(4, 4, 0.0);
+    p.observe_batch_spec_round(4, 4, -5.0);
+    p.observe_batch_spec_round(4, 4, std::numeric_limits<double>::quiet_NaN());
+    SEPPIA_TEST_EQ(p.batch_low_breakeven_streak(), 0);
+    SEPPIA_TEST_CHECK(!p.is_batch_spec_paused());
+
+    for (int i = 0; i < 3; ++i) {
+        p.observe_batch_spec_round(4, 5, 13.0);
+        SEPPIA_TEST_CHECK(!p.is_batch_spec_paused());
+    }
+    SEPPIA_TEST_EQ(p.batch_low_breakeven_streak(), 3);
+    p.observe_batch_spec_round(4, 10, 12.0);
+    SEPPIA_TEST_EQ(p.batch_low_breakeven_streak(), 0);
+
+    for (int i = 0; i < draft::DraftPolicy::k_batch_breakeven_streak; ++i) {
+        p.observe_batch_spec_round(4, 5, 13.0);
+    }
+    SEPPIA_TEST_CHECK(p.is_batch_spec_paused());
+    SEPPIA_TEST_EQ(p.batch_plain_cooldown_rounds(), draft::DraftPolicy::k_batch_breakeven_cooldown);
+    SEPPIA_TEST_EQ(p.choose_batch_tree_nodes(4, 6), 0);
+
+    for (int i = 0; i < draft::DraftPolicy::k_batch_breakeven_cooldown - 1; ++i) {
+        p.observe_batch_plain_round(4, 10.0);
+        SEPPIA_TEST_CHECK(p.is_batch_spec_paused());
+    }
+    p.observe_batch_plain_round(4, 10.0);
+    SEPPIA_TEST_CHECK(!p.is_batch_spec_paused());
+    SEPPIA_TEST_CHECK(p.choose_batch_tree_nodes(4, 6) >= 4);
+
+    constexpr int k_threads = 8;
+    std::barrier sync_point(k_threads);
+    std::mutex err_mu;
+    std::exception_ptr err;
+    std::vector<std::thread> threads;
+    threads.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+        threads.emplace_back([&, t]() {
+            sync_point.arrive_and_wait();
+            try {
+                draft::DraftPolicy local = p;
+                for (int r = 0; r < 64; ++r) {
+                    local.observe_batch_plain_round(4, 10.0 + 0.01 * t);
+                    local.observe_batch_spec_round(4, 9, 12.0);
+                    SEPPIA_TEST_CHECK(!local.is_batch_spec_paused());
+                    SEPPIA_TEST_CHECK(local.choose_batch_tree_nodes(4, 6, true) == 4);
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (!err) err = std::current_exception();
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    if (err) std::rethrow_exception(err);
+}
+
+void test_mle_depth_controller_and_mt() {
+    draft::MleDepthController ctrl{};
+    SEPPIA_TEST_EQ(ctrl.choose_depth(3, 1, 1024, false), 2);
+    SEPPIA_TEST_EQ(ctrl.choose_depth(3, 2, 1024, false), 1);
+    SEPPIA_TEST_EQ(ctrl.choose_depth(3, 1, 262144, false), 0);
+    SEPPIA_TEST_EQ(ctrl.choose_depth(3, 1, 262144, true), 3);
+
+    for (int i = 0; i < 12; ++i) ctrl.observe(2, 2);
+    SEPPIA_TEST_CHECK(ctrl.p_hat() > 0.90);
+    SEPPIA_TEST_EQ(ctrl.choose_depth(3, 1, 1024, false), 3);
+    SEPPIA_TEST_EQ(ctrl.choose_depth(3, 4, 1024, false), 3);
+
+    ctrl.reset();
+    for (int i = 0; i < 20; ++i) ctrl.observe(2, (i & 1) == 0 ? 0 : 2);
+    SEPPIA_TEST_CHECK(ctrl.p_hat() > 0.50 && ctrl.p_hat() < 0.72);
+    SEPPIA_TEST_EQ(ctrl.choose_depth(3, 1, 1024, false), 2);
+
+    ctrl.reset();
+    for (int i = 0; i < 20; ++i) ctrl.observe(3, 0);
+    SEPPIA_TEST_CHECK(ctrl.p_hat() < 0.10);
+    int probe_hits = 0;
+    for (int r = 0; r < 16; ++r) {
+        const int kd = ctrl.choose_depth(3, 1, 1024, false);
+        if (kd == 1) ++probe_hits;
+        else SEPPIA_TEST_EQ(kd, 0);
+    }
+    SEPPIA_TEST_EQ(probe_hits, 2);
+
+    constexpr int k_threads = 8;
+    std::barrier sync_point(k_threads);
+    std::mutex err_mu;
+    std::exception_ptr err;
+    std::vector<std::thread> threads;
+    threads.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+        threads.emplace_back([&, t]() {
+            sync_point.arrive_and_wait();
+            try {
+                draft::MleDepthController local{};
+                for (int r = 0; r < 64; ++r) {
+                    local.observe(3, (t + r) % 4);
+                    const int kd = local.choose_depth(3, 1, 4096, false);
+                    SEPPIA_TEST_CHECK(kd >= 0 && kd <= 3);
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (!err) err = std::current_exception();
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    if (err) std::rethrow_exception(err);
 }
 
 void test_spec_policy_warm_hysteresis_and_reset() {
@@ -657,6 +779,109 @@ void test_draft_policy_spill_miss_rate_guard() {
     SEPPIA_TEST_CHECK(std::abs((p.cost_ms(8) / p.cost_ms(1)) - base_ratio) < 1e-9);
 }
 
+void test_draft_policy_chain_calibration_and_sunk_cost() {
+    draft::DraftPolicy p(false);
+    const double init_d0 = p.chain_chance_rate(0, 0.85f);
+    const double init_d1 = p.chain_chance_rate(1, 0.85f);
+    const double init_best = p.best_chained_rate();
+    SEPPIA_TEST_NEAR(init_d0, static_cast<double>(0.85f), 1e-12);
+    SEPPIA_TEST_NEAR(init_d1, static_cast<double>(0.85f), 1e-12);
+    SEPPIA_TEST_CHECK(init_best > 0.95 && init_best <= 1.0);
+
+    const std::array<float, 3> probs_sep{0.85f, 0.85f, 0.85f};
+    for (int i = 0; i < 40; ++i) {
+        p.observe_chain(probs_sep, 1, 0.5);
+    }
+    SEPPIA_TEST_CHECK(p.chain_chance_rate(0, 0.85f) > 0.92);
+    SEPPIA_TEST_CHECK(p.chain_chance_rate(1, 0.85f) < 0.25);
+    SEPPIA_TEST_CHECK(p.best_chained_rate() < 0.30);
+
+    p.reset();
+    SEPPIA_TEST_NEAR(p.chain_chance_rate(0, 0.85f), init_d0, 1e-9);
+    SEPPIA_TEST_NEAR(p.chain_chance_rate(1, 0.85f), init_d1, 1e-9);
+    SEPPIA_TEST_NEAR(p.best_chained_rate(), init_best, 1e-9);
+
+    draft::DraftPolicy sunk(false);
+    for (int rep = 0; rep < 3; ++rep) {
+        for (int r = 1; r <= 7; ++r) {
+            sunk.observe_cost(r, 10.0 + 0.5 * static_cast<double>(r - 1));
+        }
+    }
+    const std::array<float, 2> hi_probs{0.95f, 0.95f};
+    for (int i = 0; i < 20; ++i) {
+        sunk.observe_chain(hi_probs, 2, 1.5);
+    }
+    SEPPIA_TEST_CHECK(!sunk.should_continue_chain(2, 6, 3, 4, 2.6, 0.45, 0.0, false));
+    SEPPIA_TEST_CHECK(sunk.should_continue_chain(2, 6, 3, 4, 2.6, 0.45, 20.0, false));
+
+    draft::DraftPolicy probe(false);
+    for (int rep = 0; rep < 3; ++rep) {
+        probe.observe_cost(1, 10.0);
+        probe.observe_cost(2, 10.5);
+        probe.observe_cost(3, 11.0);
+    }
+    SEPPIA_TEST_CHECK(probe.is_unmeasured(4));
+    SEPPIA_TEST_CHECK(probe.should_continue_chain(2, 6, 3, 4, 4.0, 0.50, 0.0, false));
+
+    const float nan_f = std::numeric_limits<float>::quiet_NaN();
+    const float inf_f = std::numeric_limits<float>::infinity();
+    const double nan_d = std::numeric_limits<double>::quiet_NaN();
+    const double inf_d = std::numeric_limits<double>::infinity();
+    const std::array<float, 5> bad_probs{nan_f, inf_f, -inf_f, -1.0f, 2.5f};
+    sunk.observe_chain({}, 5, 1.0);
+    sunk.observe_chain(bad_probs, 99, -3.0);
+    sunk.observe_chain(hi_probs, -5, nan_d);
+    sunk.observe_chain(hi_probs, 1, inf_d);
+    SEPPIA_TEST_CHECK(std::isfinite(sunk.chain_chance_rate(0, nan_f)));
+    SEPPIA_TEST_CHECK(std::isfinite(sunk.chain_chance_rate(1, -inf_f)));
+    SEPPIA_TEST_CHECK(std::isfinite(sunk.chain_chance_rate(1, 2.0f)));
+    SEPPIA_TEST_CHECK(sunk.best_chained_rate() >= 0.0 && sunk.best_chained_rate() <= 1.0);
+
+    SEPPIA_TEST_CHECK(!sunk.should_continue_chain(0, 6, 1, 2, 2.0, 0.9, 0.0, false));
+    SEPPIA_TEST_CHECK(!sunk.should_continue_chain(6, 6, 7, 8, 5.0, 0.9, 0.0, false));
+    SEPPIA_TEST_CHECK(!sunk.should_continue_chain(2, 6, 3, 4, nan_d, 0.9, 0.0, false));
+    SEPPIA_TEST_CHECK(!sunk.should_continue_chain(2, 6, 3, 4, 0.0, 0.9, 0.0, false));
+    SEPPIA_TEST_CHECK(!sunk.should_continue_chain(2, 6, 3, 4, -1.0, 0.9, 0.0, false));
+    SEPPIA_TEST_CHECK(!sunk.should_continue_chain(2, 6, 3, 4, 2.0, nan_d, 0.0, false));
+    SEPPIA_TEST_CHECK(!sunk.should_continue_chain(2, 6, 3, 4, 2.0, 0.04, 0.0, false));
+
+    sunk.reset();
+    SEPPIA_TEST_CHECK(sunk.is_unmeasured(4));
+    SEPPIA_TEST_NEAR(sunk.best_chained_rate(), init_best, 1e-9);
+    SEPPIA_TEST_NEAR(sunk.chain_chance_rate(0, 0.95f), static_cast<double>(0.95f), 1e-12);
+}
+
+void test_draft_policy_chain_deterministic_timing_invariance() {
+    draft::DraftPolicy a(false);
+    draft::DraftPolicy b(false);
+    const std::array<float, 3> p1{0.92f, 0.88f, 0.75f};
+    const std::array<float, 2> p2{0.60f, 0.40f};
+    for (int i = 0; i < 12; ++i) {
+        a.observe_cost(1 + (i % 7), 0.5 + 0.01 * i);
+        b.observe_cost(1 + (i % 7), 500.0 * static_cast<double>(1 + (i % 7)));
+        a.observe_chain(p1, (i % 3 == 0) ? 1 : 3, 0.05);
+        b.observe_chain(p1, (i % 3 == 0) ? 1 : 3, 999.0);
+        a.observe_chain(p2, 1, 0.02);
+        b.observe_chain(p2, 1, 777.0);
+    }
+
+    for (int depth = 1; depth <= 5; ++depth) {
+        for (double exp_tok : {1.1, 1.5, 2.2, 3.0, 4.5}) {
+            for (double run_p : {0.04, 0.10, 0.25, 0.45, 0.70, 0.95}) {
+                const bool da = a.should_continue_chain(depth, 6, depth + 1, depth + 2, exp_tok,
+                                                        run_p, 0.0, true);
+                const bool db = b.should_continue_chain(depth, 6, depth + 1, depth + 2, exp_tok,
+                                                        run_p, 12345.0, true);
+                SEPPIA_TEST_EQ(da, db);
+            }
+        }
+    }
+
+    draft::DraftPolicy fresh(false);
+    SEPPIA_TEST_CHECK(fresh.is_unmeasured(4));
+    SEPPIA_TEST_CHECK(!fresh.should_continue_chain(2, 6, 3, 4, 8.0, 0.50, 0.0, true));
+}
+
 }  // namespace
 
 int main() {
@@ -667,10 +892,14 @@ int main() {
         test_slot_bucket_clamps_to_non_power_of_two_max_slots();
         test_draft_policy_evict_cascade_and_online_knapsack();
         test_draft_policy_batch_tree_nodes();
+        test_draft_policy_live_breakeven_and_mt();
+        test_mle_depth_controller_and_mt();
         test_spec_policy_warm_hysteresis_and_reset();
         test_spec_policy_plain_probe_and_confirming();
         test_batch_spec_gate_lone_renewal_and_isolation();
         test_spec_policy_adaptive_depth_spill_and_confidence();
         test_draft_policy_spill_miss_rate_guard();
+        test_draft_policy_chain_calibration_and_sunk_cost();
+        test_draft_policy_chain_deterministic_timing_invariance();
     });
 }

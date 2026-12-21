@@ -285,6 +285,41 @@ void test_memory_math_and_profiles() {
     const gpu::Profile p3090 = gpu::pick(f3090, gpu::Preset::auto_pick, {}, cfg);
     SEPPIA_TEST_CHECK(p3090.precision.dense == weights::DenseFormat::int8);
 
+    models::DetectedModel det_q4{};
+    det_q4.family = models::ArchFamily::qwen4;
+    det_q4.config = cfg;
+    models::FootprintProbeInput q4_fp_in{};
+    q4_fp_in.config = cfg;
+    q4_fp_in.facts = f3090;
+    q4_fp_in.profile = p3090;
+    const gpu::ModelFootprint fp_q4_sm86 = models::probe_footprint(det_q4, q4_fp_in);
+    SEPPIA_TEST_EQ(fp_q4_sm86.default_kv_format, kv::Format::int8);
+    SEPPIA_TEST_EQ(fp_q4_sm86.kv_fallback[static_cast<std::size_t>(kv::Format::k8v4)],
+                   kv::Format::int8);
+
+    gpu::Facts f5090 = f3090;
+    f5090.cc_major = 12;
+    f5090.cc_minor = 0;
+    f5090.sms = 170;
+    f5090.vram_bytes = std::size_t{32} << 30;
+    f5090.has_fp8 = true;
+    q4_fp_in.facts = f5090;
+    q4_fp_in.profile = gpu::pick(f5090, gpu::Preset::auto_pick, {}, cfg);
+    const gpu::ModelFootprint fp_q4_sm120 = models::probe_footprint(det_q4, q4_fp_in);
+    SEPPIA_TEST_EQ(fp_q4_sm120.default_kv_format, kv::Format::fp8);
+    SEPPIA_TEST_EQ(fp_q4_sm120.kv_fallback[static_cast<std::size_t>(kv::Format::k8v4)],
+                   kv::Format::fp8);
+
+    gpu::Facts f4090 = f3090;
+    f4090.cc_major = 8;
+    f4090.cc_minor = 9;
+    f4090.sms = 128;
+    f4090.has_fp8 = true;
+    q4_fp_in.facts = f4090;
+    q4_fp_in.profile = gpu::pick(f4090, gpu::Preset::auto_pick, {}, cfg);
+    const gpu::ModelFootprint fp_q4_sm89 = models::probe_footprint(det_q4, q4_fp_in);
+    SEPPIA_TEST_EQ(fp_q4_sm89.default_kv_format, kv::Format::fp8);
+
     const std::size_t q4_seal2_fixed = kv::fixed_bytes(kv::Format::seal2, cfg) + q4::qsa_index_bytes(0, cfg);
     const gpu::KvFormatFootprint q4_seal2{
         .page_tokens = 16,
@@ -1244,12 +1279,10 @@ void test_spilled_moe_decode_routing_sweep() {
         for (int fetch_scratch : {8, 64}) {
             const bool active = live_slots < k_exp || fetch_scratch > 0;
             for (int tokens : {1, 8, 16, 20, 24, 32, 48}) {
-                for (bool fast_wide : {false, true}) {
-                    const bool can_s8tc = fast_wide && tokens <= 32;
-                    const bool can_nvfp4 = !fast_wide && tokens <= 32;
+                for (int decode_limit : {8, 32}) {
                     const bool use_prefill = q4::should_use_prefill_moe(
-                        false, tokens, can_s8tc, can_nvfp4, active, live_slots, fetch_scratch,
-                        k_exp, k_tk);
+                        false, tokens, decode_limit, active, live_slots, fetch_scratch, k_exp,
+                        k_tk);
                     if (!use_prefill) {
                         SEPPIA_TEST_CHECK(!active || live_slots >= k_exp ||
                                           tokens * k_tk <= live_slots + fetch_scratch);
@@ -1258,17 +1291,17 @@ void test_spilled_moe_decode_routing_sweep() {
                         SEPPIA_TEST_EQ(use_prefill, tokens > 8);
                     }
                     if (live_slots == k_exp) {
-                        SEPPIA_TEST_EQ(use_prefill, tokens > 32);
+                        SEPPIA_TEST_EQ(use_prefill, tokens > decode_limit);
                     }
                 }
             }
         }
     }
-    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(true, 1, true, true, false, 256, 0, k_exp, k_tk));
-    SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 16, true, false, false, 256, 0, k_exp, k_tk));
-    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 16, true, false, true, 19, 64, k_exp, k_tk));
-    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 32, false, true, true, 191, 64, k_exp, k_tk));
-    SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 32, false, true, true, 192, 64, k_exp, k_tk));
+    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(true, 1, 32, false, 256, 0, k_exp, k_tk));
+    SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 16, 32, false, 256, 0, k_exp, k_tk));
+    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 16, 32, true, 19, 64, k_exp, k_tk));
+    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 32, 32, true, 191, 64, k_exp, k_tk));
+    SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 32, 32, true, 192, 64, k_exp, k_tk));
 }
 
 void test_qwen4_mtp_window_and_batch_keys() {
@@ -1394,6 +1427,65 @@ void test_qwen4_mtp_window_and_batch_keys() {
     SEPPIA_TEST_CHECK(!(base == diff_stoch));
 }
 
+void test_mrope_positions_and_incremental_delta() {
+    const std::array<q4::MropeImageSpan, 1> img_256{{{.token_pos = 10, .grid_h = 8, .grid_w = 8}}};
+    const q4::MropePositions p256 = q4::build_mrope_positions(0, 102, 0, img_256);
+    SEPPIA_TEST_EQ(p256.base_pos, 0);
+    SEPPIA_TEST_EQ(p256.rope_pos_delta, -56);
+    SEPPIA_TEST_EQ(p256.thw.size(), std::size_t{102} * 3u);
+    SEPPIA_TEST_EQ(p256.thw[9u * 3u + 0u], 9);
+    SEPPIA_TEST_EQ(p256.thw[10u * 3u + 0u], 10);
+    SEPPIA_TEST_EQ(p256.thw[10u * 3u + 1u], 10);
+    SEPPIA_TEST_EQ(p256.thw[10u * 3u + 2u], 10);
+    SEPPIA_TEST_EQ(p256.thw[73u * 3u + 0u], 10);
+    SEPPIA_TEST_EQ(p256.thw[73u * 3u + 1u], 17);
+    SEPPIA_TEST_EQ(p256.thw[73u * 3u + 2u], 17);
+    SEPPIA_TEST_EQ(p256.thw[74u * 3u + 0u], 18);
+    SEPPIA_TEST_EQ(p256.thw[101u * 3u + 0u], 45);
+
+    const std::array<q4::MropeImageSpan, 1> img_wide{
+        {{.token_pos = 10, .grid_h = 2, .grid_w = 94}}};
+    const q4::MropePositions pwide = q4::build_mrope_positions(0, 227, 0, img_wide);
+    SEPPIA_TEST_EQ(pwide.base_pos, 0);
+    SEPPIA_TEST_EQ(pwide.rope_pos_delta, -94);
+
+    const std::array<q4::MropeImageSpan, 2> both_imgs{{
+        {.token_pos = 10, .grid_h = 8, .grid_w = 8},
+        {.token_pos = 110, .grid_h = 2, .grid_w = 94},
+    }};
+    const q4::MropePositions single = q4::build_mrope_positions(0, 320, 0, both_imgs);
+    SEPPIA_TEST_EQ(single.rope_pos_delta, -150);
+
+    const q4::MropePositions turn1 = q4::build_mrope_positions(0, 96, 0, img_256);
+    SEPPIA_TEST_EQ(turn1.rope_pos_delta, -56);
+    const std::array<q4::MropeImageSpan, 1> img2_only{
+        {{.token_pos = 110, .grid_h = 2, .grid_w = 94}}};
+    const q4::MropePositions turn2 =
+        q4::build_mrope_positions(96, 320 - 96, turn1.rope_pos_delta, img2_only);
+    SEPPIA_TEST_EQ(turn2.base_pos, 96);
+    SEPPIA_TEST_EQ(turn2.rope_pos_delta, single.rope_pos_delta);
+    SEPPIA_TEST_EQ(turn2.thw.size(), std::size_t{320 - 96} * 3u);
+    for (int pos = 96; pos < 320; ++pos) {
+        for (std::size_t axis = 0; axis < 3u; ++axis) {
+            SEPPIA_TEST_EQ(turn2.thw[static_cast<std::size_t>(pos - 96) * 3u + axis],
+                           single.thw[static_cast<std::size_t>(pos) * 3u + axis]);
+        }
+    }
+
+    const q4::MropePositions text_followup =
+        q4::build_mrope_positions(96, 24, turn1.rope_pos_delta, {});
+    SEPPIA_TEST_EQ(text_followup.base_pos, 96);
+    SEPPIA_TEST_EQ(text_followup.rope_pos_delta, turn1.rope_pos_delta);
+    SEPPIA_TEST_EQ(text_followup.thw.size(), std::size_t{24} * 3u);
+    SEPPIA_TEST_EQ(text_followup.thw[0], 40);
+
+    const q4::MropePositions full_list_resumed =
+        q4::build_mrope_positions(96, 320 - 96, 0, both_imgs);
+    SEPPIA_TEST_EQ(full_list_resumed.base_pos, 0);
+    SEPPIA_TEST_EQ(full_list_resumed.rope_pos_delta, single.rope_pos_delta);
+    SEPPIA_TEST_CHECK(full_list_resumed.thw == single.thw);
+}
+
 }  // namespace
 
 int main() {
@@ -1413,5 +1505,6 @@ int main() {
         test_ple_path_override_duplicate_tensor();
         test_spilled_moe_decode_routing_sweep();
         test_qwen4_mtp_window_and_batch_keys();
+        test_mrope_positions_and_incremental_delta();
     });
 }

@@ -82,28 +82,35 @@ moe_down_kquant_m1_direct_kernel(const uint16_t* __restrict__ act, const int32_t
     const std::size_t row_off = static_cast<std::size_t>(row_i);
     const uint64_t pol = l2::policy<E>();
 
-    auto load_slot = [&](int slot) {
-        const int e = __ldg(idx + slot);
-        const std::size_t row = static_cast<std::size_t>(e) * kH + row_off;
+    auto load_slot = [&](int slot, int& out_e) {
+        out_e = __ldg(idx + slot);
+        if (out_e < 0) return Sb256Raw8L<k_fmt>{};
+        const std::size_t row = static_cast<std::size_t>(out_e) * kH + row_off;
         return load_sb256_raw_8l<k_fmt, E>(w + row * k_rb, sb, l8, pol);
     };
 
-    Sb256Raw8L<k_fmt> nxt = load_slot(slot_grp * (2 * k_steps) + hw);
+    const uint32_t hmask = hw ? 0xFFFF0000u : 0x0000FFFFu;
+    int nxt_e = -1;
+    Sb256Raw8L<k_fmt> nxt = load_slot(slot_grp * (2 * k_steps) + hw, nxt_e);
     pdl_wait();
     float acc = 0.0f;
 #pragma unroll
     for (int step = 0; step < k_steps; ++step) {
         const int slot = slot_grp * (2 * k_steps) + 2 * step + hw;
+        const int cur_e = nxt_e;
         const Sb256Raw8L<k_fmt> cur = nxt;
-        if (step + 1 < k_steps) nxt = load_slot(slot + 2);
-        const auto dec = decode_sb256_8l<k_fmt>(cur, l8, sb_base, 0xFFFFFFFFu);
-        float dot =
-            dot_kquant_8l_bf16<k_fmt>(dec, sb, l8, act + static_cast<std::size_t>(slot) * kI);
+        if (step + 1 < k_steps) nxt = load_slot(slot + 2, nxt_e);
+        float dot = 0.0f;
+        if (cur_e >= 0) {
+            const auto dec = decode_sb256_8l<k_fmt>(cur, l8, sb_base, hmask);
+            dot = dot_kquant_8l_bf16<k_fmt>(dec, sb, l8,
+                                            act + static_cast<std::size_t>(slot) * kI);
+        }
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 8);
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
-        if (l16 == 0) {
+        if (l16 == 0 && cur_e >= 0) {
             acc = __fadd_rn(acc, __fmul_rn(__ldg(wts + slot), round_bf16(dot)));
         }
     }
@@ -125,7 +132,7 @@ moe_down_kquant_m1_direct_kernel(const uint16_t* __restrict__ act, const int32_t
 }
 
 template <int kH, int kI, ExpertFormat k_fmt, l2::Evict E>
-__global__ void __launch_bounds__(256, 2)
+__global__ void __launch_bounds__(256, k_fmt == ExpertFormat::q6_k ? 3 : 4)
 moe_down_q8_m1_fast_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
                            const float* __restrict__ wts, const uint8_t* __restrict__ w,
                            const float* __restrict__ conv_w, float* __restrict__ conv_state,
@@ -139,6 +146,7 @@ moe_down_q8_m1_fast_kernel(const uint16_t* __restrict__ act, const int32_t* __re
     __shared__ int32_t q_qs[k_topk][k_blocks][8];
     __shared__ float q_d[k_topk][k_blocks];
     __shared__ Q8SumBuf<k_need_sum, k_topk, k_blocks> q_sum;
+    __shared__ int s_idx[k_topk];
     __shared__ float s_wts[k_topk];
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -153,34 +161,34 @@ moe_down_q8_m1_fast_kernel(const uint16_t* __restrict__ act, const int32_t* __re
     const uint64_t pol = l2::policy<E>();
 
     const std::size_t row_off = static_cast<std::size_t>(tile) * k_rows + warp;
-    Sb256Raw8L<k_fmt> pref[4];
-#pragma unroll
-    for (int step = 0; step < 4; ++step) {
-        const int slot = 2 * step + hw;
-        const int e = pdl_load_gpu_relaxed_i32(idx + slot);
-        const std::size_t row = static_cast<std::size_t>(e) * kH + row_off;
-        pref[step] = load_sb256_raw_8l<k_fmt, E>(w + row * k_rb, sb, l8, pol);
-    }
 
     pdl_wait();
     if (tid < k_topk) {
+        s_idx[tid] = pdl_load_gpu_relaxed_i32(idx + tid);
         s_wts[tid] = pdl_load_gpu_relaxed_f32(wts + tid);
     }
     quantize_q8_1_coop<256, k_topk, kI, k_need_sum>(act, k_topk, q_qs, q_d, q_sum);
     __syncthreads();
 
+    const uint32_t hmask = hw ? 0xFFFF0000u : 0x0000FFFFu;
     float acc = 0.0f;
-#pragma unroll
+#pragma unroll 1
     for (int step = 0; step < 4; ++step) {
         const int slot = 2 * step + hw;
-        const Sb256Dec8L<k_fmt> dec = decode_sb256_8l<k_fmt>(pref[step], l8, sb_base, 0xFFFFFFFFu);
-        float dot = dot_sb256_8l_smem<k_fmt, k_blocks, k_need_sum>(
-            dec, sb, l8, q_qs[slot], q_d[slot], q_sum.v[k_need_sum ? slot : 0]);
+        const int e = s_idx[slot];
+        float dot = 0.0f;
+        if (e >= 0) {
+            const std::size_t row = static_cast<std::size_t>(e) * kH + row_off;
+            const Sb256Raw8L<k_fmt> raw = load_sb256_raw_8l<k_fmt, E>(w + row * k_rb, sb, l8, pol);
+            const Sb256Dec8L<k_fmt> dec = decode_sb256_8l<k_fmt>(raw, l8, sb_base, hmask);
+            dot = dot_sb256_8l_smem<k_fmt, k_blocks, k_need_sum>(
+                dec, sb, l8, q_qs[slot], q_d[slot], q_sum.v[k_need_sum ? slot : 0]);
+        }
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 8);
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
-        if (l16 == 0) acc = __fadd_rn(acc, __fmul_rn(s_wts[slot], round_bf16(dot)));
+        if (l16 == 0 && e >= 0) acc = __fadd_rn(acc, __fmul_rn(s_wts[slot], round_bf16(dot)));
     }
     acc = __fadd_rn(acc, __shfl_xor_sync(0xFFFFFFFFu, acc, 16));
     pdl_trigger();
@@ -299,7 +307,7 @@ moe_down_q8_multi_preq_kernel(const Q8Block* __restrict__ q_act, const int32_t* 
 }
 
 template <int kH, int kI, int kExperts, ExpertFormat k_fmt, bool Tree, l2::Evict E>
-__global__ void __launch_bounds__(128, 1)
+__global__ void __launch_bounds__(128, 2)
 moe_down_q8_multi_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
                          const float* __restrict__ wts, const uint8_t* __restrict__ w, int m,
                          const float* __restrict__ conv_w, float* __restrict__ conv_state,
@@ -312,17 +320,23 @@ moe_down_q8_multi_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
     constexpr bool k_need_sum = k_q8_needs_sum<k_fmt>;
     constexpr std::size_t k_rb = expert_row_bytes(k_fmt, kI);
 
-    __shared__ int32_t q_qs[k_max_slots][k_blocks][8];
-    __shared__ float q_d[k_max_slots][k_blocks];
-    __shared__ Q8SumBuf<k_need_sum, k_max_slots, k_blocks> q_sum;
+    __shared__ union {
+        struct {
+            int32_t q_qs[k_max_slots][k_blocks][8];
+            float q_d[k_max_slots][k_blocks];
+            Q8SumBuf<k_need_sum, k_max_slots, k_blocks> q_sum;
+        } q;
+        struct {
+            float pbuf[2][k_max_m][k_rows];
+            float sbuf[k_max_m][k_rows];
+        } epi;
+    } sm;
     __shared__ int uexp[k_max_slots];
     __shared__ uint64_t umask[k_max_slots];
     __shared__ float swts[k_max_slots];
     __shared__ uint8_t first_lo_slot[kExperts];
     __shared__ uint32_t hi_for_lo[32];
     __shared__ int nuniq;
-    __shared__ float pbuf[2][k_max_m][k_rows];
-    __shared__ float sbuf[k_max_m][k_rows];
 
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -343,7 +357,7 @@ moe_down_q8_multi_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
                                              first_lo_slot, hi_for_lo);
     }
     pdl_wait();
-    quantize_q8_1_coop<128, k_max_slots, kI, k_need_sum>(act, nslots, q_qs, q_d, q_sum);
+    quantize_q8_1_coop<128, k_max_slots, kI, k_need_sum>(act, nslots, sm.q.q_qs, sm.q.q_d, sm.q.q_sum);
     __syncthreads();
 
     const int u_count = nuniq;
@@ -366,7 +380,7 @@ moe_down_q8_multi_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
                 km &= km - 1u;
                 const int sl = mi * k_topk + k;
                 float dot = dot_sb256_q8<k_fmt, k_blocks, k_need_sum>(
-                    wl, b0, b1, q_qs[sl], q_d[sl], q_sum.v[k_need_sum ? sl : 0]);
+                    wl, b0, b1, sm.q.q_qs[sl], sm.q.q_d[sl], sm.q.q_sum.v[k_need_sum ? sl : 0]);
                 dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
                 dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
                 dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
@@ -375,20 +389,21 @@ moe_down_q8_multi_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
         }
     }
 
+    __syncthreads();
     if ((lane & 7) == 0) {
         const int r = r_grp * 4 + r_in_w;
 #pragma unroll
-        for (int mi = 0; mi < k_max_m; ++mi) pbuf[p][mi][r] = acc[mi];
+        for (int mi = 0; mi < k_max_m; ++mi) sm.epi.pbuf[p][mi][r] = acc[mi];
     }
     __syncthreads();
     pdl_trigger();
     if (threadIdx.x < k_rows * m) {
         const int r = static_cast<int>(threadIdx.x) & (k_rows - 1);
         const int mi = static_cast<int>(threadIdx.x) >> 3;
-        sbuf[mi][r] = round_bf16(__fadd_rn(pbuf[0][mi][r], pbuf[1][mi][r]));
+        sm.epi.sbuf[mi][r] = round_bf16(__fadd_rn(sm.epi.pbuf[0][mi][r], sm.epi.pbuf[1][mi][r]));
     }
     __syncthreads();
-    apply_down_epilogue<k_rows, Tree, kH>(tile, m, sbuf, conv_w, conv_state, out, conv_hist,
+    apply_down_epilogue<k_rows, Tree, kH>(tile, m, sm.epi.sbuf, conv_w, conv_state, out, conv_hist,
                                           tree_mask);
 }
 

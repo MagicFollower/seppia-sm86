@@ -326,6 +326,7 @@ struct SpillStats {
     uint64_t promotions = 0;
     int crossover_tokens = 0;
     float miss_frac_ema = 0.0f;
+    double measured_pcie_gbps = 0.0;
 };
 
 static_assert(!std::is_polymorphic_v<LoraAdapterSpec>);
@@ -338,16 +339,27 @@ struct LiveStats {
     std::string model_id;
     std::string gpu_name;
     int gpu_cc = 0;
+    bool gpu_has_sm120a = false;
     int gpu_sms = 0;
+    std::size_t mem_bw_gbps = 0;
     std::size_t vram_used_bytes = 0;
     std::size_t vram_total_bytes = 0;
     double ready_s = 0.0;
     std::string precision_name;
     std::string dense_summary;
+    int resident_layers = 0;
+    int total_layers = 0;
+    bool embed_on_host = false;
     kv::Format kv_format = kv::Format::int8;
     std::size_t kv_bytes = 0;
     std::size_t kv_vmm_committed_bytes = 0;
     std::size_t kv_vmm_reserved_bytes = 0;
+    int kv_mapped_pages = 0;
+    int kv_reserved_pages = 0;
+    int moe_cache_live_slots = 0;
+    int moe_cache_max_slots = 0;
+    double live_prefill_tok_s = 0.0;
+    double live_decode_tok_s = 0.0;
     int max_ctx_tokens = 0;
     int used_ctx_tokens = 0;
     int prefill_chunk_tokens = 0;
@@ -355,6 +367,7 @@ struct LiveStats {
     int max_slots = 1;
     draft::Kind drafter = draft::Kind::none;
     std::string drafter_label;
+    bool drafter_is_auto = true;
     float drafter_min_confidence = 0.0f;
     std::size_t drafter_workspace_bytes = 0;
     edit::Kind edit_kind = edit::Kind::none;

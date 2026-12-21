@@ -3,6 +3,7 @@
 #include "core/checkpoint.h"
 #include "core/math.h"
 #include "kernels/head/pruned_unembed.h"
+#include "models/common/dflash2_config.h"
 #include "models/common/weight_layout.h"
 #include "seppia/kv.h"
 #include "seppia/memory_plan.h"
@@ -26,6 +27,9 @@ inline void fill_gqa_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
                                    bool allow_low_bit = true,
                                    std::size_t extra_bytes_per_token = 0) noexcept {
     fp.default_kv_format = default_fmt;
+    if (cfg.max_position_embeddings > 0 && fp.max_position_embeddings == 0) {
+        fp.max_position_embeddings = cfg.max_position_embeddings;
+    }
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);
         fp.kv_fallback[i] = default_fmt;
@@ -41,10 +45,16 @@ inline void fill_gqa_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
         const std::size_t page_bytes =
             static_cast<std::size_t>(cfg.effective_full_visits()) * per_visit +
             extra_bytes_per_token * static_cast<std::size_t>(page_tokens);
+        const std::size_t planes_per_visit =
+            2u + (sp.aux_block_bytes > 0 ? 1u : 0u) + (extra_bytes_per_token > 0 ? 1u : 0u);
+        const std::size_t vmm_rounding =
+            static_cast<std::size_t>(cfg.effective_full_visits()) * planes_per_visit *
+            (std::size_t{2} << 20);
         fp.kv_by_format[i] = gpu::KvFormatFootprint{
             .page_tokens = page_tokens,
             .bytes_per_page = page_bytes,
             .fixed_bytes = kv::fixed_bytes(fmt, cfg),
+            .vmm_rounding_bytes = vmm_rounding,
         };
     }
 }
@@ -53,6 +63,9 @@ inline void fill_mla_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
                                    kv::Format default_fmt = kv::Format::fp8,
                                    bool allow_low_bit = true) noexcept {
     fp.default_kv_format = default_fmt;
+    if (cfg.max_position_embeddings > 0 && fp.max_position_embeddings == 0) {
+        fp.max_position_embeddings = cfg.max_position_embeddings;
+    }
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);
         fp.kv_fallback[i] = default_fmt;
@@ -64,10 +77,13 @@ inline void fill_mla_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
         const kv::MlaSpec mla = kv::mla_spec(fmt, cfg);
         const std::size_t page_bytes =
             static_cast<std::size_t>(cfg.effective_full_visits()) * mla.page_bytes();
+        const std::size_t vmm_rounding =
+            static_cast<std::size_t>(cfg.effective_full_visits()) * 2u * (std::size_t{2} << 20);
         fp.kv_by_format[i] = gpu::KvFormatFootprint{
             .page_tokens = mla.page_tokens,
             .bytes_per_page = page_bytes,
             .fixed_bytes = 0,
+            .vmm_rounding_bytes = vmm_rounding,
         };
     }
 }
@@ -210,13 +226,27 @@ inline bool is_excluded_fp8_repack_tensor(std::string_view name) noexcept {
 }
 
 inline std::size_t probe_external_drafter_bytes(const std::filesystem::path& drafter_path,
-                                                const gpu::Profile& profile) noexcept {
+                                                const gpu::Profile& profile,
+                                                int max_ctx_tokens = 0,
+                                                bool host_codebooks = false) noexcept {
     if (drafter_path.empty()) return 0;
     std::error_code ec;
     if (!std::filesystem::exists(drafter_path, ec) || ec) return 0;
     const weights::DenseFormat draft_fmt =
-        profile.precision.dense == weights::DenseFormat::bf16 ? weights::DenseFormat::bf16
-                                                              : weights::DenseFormat::int8;
+        profile.precision.draft.value_or(profile.precision.dense == weights::DenseFormat::bf16
+                                             ? weights::DenseFormat::bf16
+                                             : weights::DenseFormat::int8);
+    if (dflash2::is_dflash2_checkpoint(drafter_path)) {
+        try {
+            const dflash2::Config cfg = dflash2::load_config(drafter_path);
+            const int full_cap = cfg.has_full_attention_layer()
+                                     ? dflash2::k_tight_vram_full_ring_cap
+                                     : 0;
+            return dflash2::estimate_dflash2_vram_bytes(cfg, draft_fmt, max_ctx_tokens,
+                                                        host_codebooks, full_cap);
+        } catch (...) {
+        }
+    }
     try {
         const checkpoint::Bundle bundle(drafter_path);
         std::size_t total = 0;

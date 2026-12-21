@@ -175,7 +175,7 @@ void compute_ref_logits_and_argmax(const GpuContext& ctx, int m, int rows, int c
                                    std::vector<int32_t>& ref_argmax) {
     ref_logits.assign(sz(m, rows), 0.0f);
     ref_argmax.assign(sz(m), 0);
-    if (m <= 8) {
+    if (m <= 8 || !dense::supports_gemv(w_desc, std::min(8, m))) {
         for (int mi = 0; mi < m; ++mi) {
             for (int r = 0; r < rows; ++r) {
                 double acc = 0.0;
@@ -583,10 +583,39 @@ void run_synthetic_all_formats_suite(const GpuContext& ctx, bool fast) {
             verify_pruned_exactness(ctx, rng, dm.desc(), dm.ref_f32(), idx, h, 1e-4f, fast);
         }
         for (F fmt : {F::q4_0, F::q5_0, F::q8_0, F::q4_k, F::q5_k, F::q6_k, F::iq4_nl, F::iq4_xs,
-                      F::mxfp4}) {
+                      F::mxfp4, F::mxfp8, F::mxfp8_block32}) {
             const DenseMat dm = make_dense(rng, rows, cols, fmt, 0.03, true, 13, 77, GgufProfile::pruned);
             const std::vector<float> ref_w = dm.ref_f32();
             verify_pruned_exactness(ctx, rng, dm.desc(), ref_w, idx, h, 1e-4f, fast);
+            if (fmt == F::mxfp8 || fmt == F::mxfp8_block32) {
+                SEPPIA_TEST_CHECK(
+                    !head::pruned::supports_format(fmt, weights::DenseLayout::s8tc_16x32));
+                weights::Dense no_sc = dm.desc();
+                no_sc.scales = nullptr;
+                SEPPIA_TEST_CHECK(!head::pruned::supports_weights(no_sc));
+                if (cols == 2048) {
+                    PrunedHarness h_wide(rows, cols, false, 16);
+                    for (auto mode : {head::pruned::MmaMode::b1_xor, head::pruned::MmaMode::s8}) {
+                        if (mode == head::pruned::MmaMode::b1_xor && ctx.facts.cc_major >= 10) {
+                            continue;
+                        }
+                        const auto idx_m = h_wide.idx(0, mode);
+                        head::pruned::build(dm.desc(), idx_m, ctx.stream.get());
+                        for (int m_w : {1, 4, 8, 16}) {
+                            const auto x_bf16 = to_bf16(make_boosted_queries(
+                                rng, m_w, rows, cols, ref_w, 0.5, 12.0f, false, true, true));
+                            DeviceArray<uint16_t> x_dev(x_bf16);
+                            std::vector<float> ref_logits;
+                            std::vector<int32_t> ref_argmax;
+                            compute_ref_logits_and_argmax(ctx, m_w, rows, cols, ref_w, x_bf16,
+                                                          x_dev, dm.desc(), ref_logits, ref_argmax);
+                            check_pruned_argmax_and_topk(ctx, x_dev, m_w, rows, dm.desc(), idx_m,
+                                                         h_wide, ref_logits, ref_argmax, {1, 8},
+                                                         1e-4f);
+                        }
+                    }
+                }
+            }
             if (fmt == F::q8_0) {
                 const SplitQ8Weight w_sp = split_q8_weight(ctx, dm.desc());
                 verify_pruned_exactness(ctx, rng, w_sp.desc, ref_w, idx, h, 1e-4f, fast);
@@ -923,6 +952,89 @@ void run_multi_width_suite(GpuContext& ctx) {
         SEPPIA_TEST_EQ(h.got_out.download()[0], best_ref);
     }
     vram.check_clean("pruned_multi_width");
+}
+
+void run_unspecialized_width_batch_suite(const GpuContext& ctx) {
+    VramScope vram;
+    {
+        Rng rng(0x3072BEEFULL);
+        constexpr int rows = 2048;
+        constexpr int top_k = 8;
+        for (int cols : {512, 1024, 3072, 4096}) {
+            SEPPIA_TEST_CHECK(head::pruned::is_supported_cols(cols));
+            std::vector<float> w_raw = randn(rng, sz(rows, cols), 0.04);
+            std::vector<float> cluster_dir(sz(cols), 0.0f);
+            for (int c = 0; c < cols; ++c) {
+                cluster_dir[sz(c)] = 0.06f + 0.02f * static_cast<float>(rng.normal());
+            }
+            for (int r = 0; r < rows; ++r) {
+                if ((r & 3) == 0) {
+                    for (int c = 0; c < cols; ++c) {
+                        w_raw[sz(r, cols) + sz(c)] += 0.65f * cluster_dir[sz(c)];
+                    }
+                }
+            }
+            for (int mi = 0; mi < 8; ++mi) {
+                const int target = 1001 + mi * 97;
+                for (int c = 0; c < cols; ++c) {
+                    w_raw[sz(target, cols) + sz(c)] += 1.0f * cluster_dir[sz(c)];
+                }
+            }
+            const std::vector<uint16_t> w_bf16_h = to_bf16(w_raw);
+            std::vector<float> w_ref(sz(rows, cols));
+            for (std::size_t i = 0; i < w_ref.size(); ++i) w_ref[i] = bf16_to_f32(w_bf16_h[i]);
+            const DeviceArray<uint16_t> w_bf16_dev(w_bf16_h);
+            WeightBundle wb = make_native_weights(w_bf16_dev, rows, cols,
+                                                  weights::DenseFormat::bf16, ctx.stream.get());
+            PrunedHarness h(rows, cols, false, 8);
+
+            for (head::pruned::MmaMode mode :
+                 {head::pruned::MmaMode::b1_xor, head::pruned::MmaMode::s8}) {
+                if (mode == head::pruned::MmaMode::b1_xor && ctx.facts.cc_major >= 10) continue;
+                const auto idx = h.idx(ctx.facts.sms, mode);
+                head::pruned::build(wb.desc, idx, ctx.stream.get());
+                ctx.sync();
+
+                for (int m : {1, 2, 3, 4, 8}) {
+                    std::vector<float> x_f32 = randn(rng, sz(m, cols), 0.10);
+                    for (int mi = 0; mi < m; ++mi) {
+                        const int target = 1001 + mi * 97;
+                        for (int c = 0; c < cols; ++c) {
+                            x_f32[sz(mi, cols) + sz(c)] +=
+                                4.0f * w_ref[sz(target, cols) + sz(c)];
+                        }
+                    }
+                    const std::vector<uint16_t> x_bf16 = to_bf16(x_f32);
+                    const DeviceArray<uint16_t> x_dev(x_bf16);
+
+                    std::vector<float> ref_logits;
+                    std::vector<int32_t> ref_argmax;
+                    compute_ref_logits_and_argmax(ctx, m, rows, cols, w_ref, x_bf16, x_dev, wb.desc,
+                                                  ref_logits, ref_argmax);
+
+                    for (int rep = 0; rep < 3; ++rep) {
+                        head::pruned::argmax(x_dev.get(), m, wb.desc, idx, h.got_out.get(), h.ws(),
+                                             ctx.stream.get(), h.stats_dev.get(), 0.0f);
+                        ctx.sync();
+                        const auto got = h.got_out.download();
+                        for (int mi = 0; mi < m; ++mi) {
+                            SEPPIA_TEST_EQ(got[sz(mi)], ref_argmax[sz(mi)]);
+                        }
+                    }
+
+                    head::pruned::topk(x_dev.get(), m, top_k, wb.desc, idx, h.got_topk_ids.get(),
+                                       h.got_topk_vals.get(), h.ws(), ctx.stream.get(),
+                                       h.stats_dev.get(), false);
+                    ctx.sync();
+                    verify_topk_rows(m, rows, top_k, ref_logits, h.got_topk_ids.download(),
+                                     h.got_topk_vals.download(), 1e-4f);
+                }
+            }
+        }
+        std::printf(
+            "PASS pruned_unembed unspecialized widths (512,1024,3072,4096) M=1,2,3,4,8 b1_xor+s8\n");
+    }
+    vram.check_clean("pruned_unspecialized_width_batch");
 }
 
 void run_wide_batch_suite(const GpuContext& ctx, bool fast) {
@@ -1277,6 +1389,214 @@ void run_wide_non_mult4_and_graph_stress_suite(const GpuContext& ctx, bool fast)
     vram.check_clean("pruned_wide_non_mult4_graph_stress");
 }
 
+void test_pruned_argmax_max_prob_matrix(const GpuContext& ctx, bool fast) {
+    Rng rng(20261220);
+    constexpr int cols = 2048;
+    const std::vector<int> row_cases = {4093, 32773};
+    const std::vector<int> m_cases = {1, 2, 4, 8};
+    const std::vector<float> mu_shifts = {-15.0f, 0.0f, 15.0f};
+    const std::vector<float> softcaps = {0.0f, 30.0f};
+    const std::vector<head::pruned::MmaMode> modes =
+        ctx.facts.cc_major < 10
+            ? std::vector<head::pruned::MmaMode>{head::pruned::MmaMode::b1_xor,
+                                                 head::pruned::MmaMode::s8}
+            : std::vector<head::pruned::MmaMode>{head::pruned::MmaMode::s8};
+
+    auto fp64_max_prob = [](const std::vector<float>& logits, float softcap) -> double {
+        double m_val = -std::numeric_limits<double>::infinity();
+        std::vector<double> sc(logits.size());
+        for (std::size_t i = 0; i < logits.size(); ++i) {
+            double v = static_cast<double>(logits[i]);
+            if (softcap > 0.0f) {
+                const float bf = bf16_to_f32(f32_to_bf16(logits[i]));
+                v = std::tanh(static_cast<double>(bf) / static_cast<double>(softcap)) *
+                    static_cast<double>(softcap);
+            }
+            sc[i] = v;
+            if (v > m_val) m_val = v;
+        }
+        double z = 0.0;
+        for (double v : sc) z += std::exp(v - m_val);
+        return 1.0 / z;
+    };
+
+    for (int rows : row_cases) {
+        std::vector<float> w_base(sz(rows, cols));
+        for (int r = 0; r < rows; ++r) {
+            double nrm = 0.0;
+            for (int c = 0; c < cols; ++c) {
+                const float v = static_cast<float>(rng.normal());
+                w_base[sz(r, cols) + sz(c)] = v;
+                nrm += static_cast<double>(v) * static_cast<double>(v);
+            }
+            const float inv = static_cast<float>(1.0 / std::sqrt(nrm));
+            for (int c = 0; c < cols; ++c) w_base[sz(r, cols) + sz(c)] *= inv;
+        }
+
+        const float mu_scale = 1.0f / std::sqrt(256.0f);
+        std::vector<uint16_t> w_bf16_h(sz(rows, cols));
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < cols; ++c) {
+                const float v = w_base[sz(r, cols) + sz(c)] + (c < 256 ? 1.5f * mu_scale : 0.0f);
+                w_bf16_h[sz(r, cols) + sz(c)] = f32_to_bf16(v);
+            }
+        }
+        DeviceArray<uint16_t> w_bf16_dev(w_bf16_h);
+        WeightBundle wb =
+            make_native_weights(w_bf16_dev, rows, cols, weights::DenseFormat::bf16, ctx.stream.get());
+
+        PrunedHarness h(rows, cols, true, 16);
+        DeviceArray<float> got_probs(16);
+
+        for (head::pruned::MmaMode mode : modes) {
+            const auto idx = h.idx(ctx.facts.sms, mode);
+            head::pruned::build(wb.desc, idx, ctx.stream.get());
+            ctx.sync();
+
+            {
+                DeviceArray<uint16_t> x9(sz(9, cols));
+                bool threw = false;
+                try {
+                    head::pruned::argmax(x9.get(), 9, wb.desc, idx, h.got_out.get(), h.ws(),
+                                         ctx.stream.get(), nullptr, 30.0f, got_probs.get());
+                } catch (const std::exception&) {
+                    threw = true;
+                }
+                SEPPIA_TEST_CHECK(threw);
+            }
+
+            for (int m : m_cases) {
+                for (float softcap : softcaps) {
+                    if (fast && rows == 32773 && (m == 2 || m == 4) && softcap == 0.0f) continue;
+                    std::vector<float> x_f32(sz(m, cols), 0.0f);
+                    for (int mi = 0; mi < m; ++mi) {
+                        const float target_mu = mu_shifts[static_cast<std::size_t>(mi % 3)];
+                        const int target_row = (17 + mi * 313) % rows;
+                        const float boost = 9.0f + 2.0f * static_cast<float>(mi % 4);
+                        for (int c = 0; c < cols; ++c) {
+                            x_f32[sz(mi, cols) + sz(c)] =
+                                boost * w_base[sz(target_row, cols) + sz(c)] +
+                                0.15f * static_cast<float>(rng.normal());
+                        }
+                        double cur_mu = 0.0;
+                        for (int c = 0; c < 256; ++c) {
+                            cur_mu += static_cast<double>(x_f32[sz(mi, cols) + sz(c)]) *
+                                      static_cast<double>(1.5f * mu_scale);
+                        }
+                        const float delta_coeff =
+                            static_cast<float>((static_cast<double>(target_mu) - cur_mu) / 1.5) *
+                            mu_scale;
+                        for (int c = 0; c < 256; ++c) {
+                            x_f32[sz(mi, cols) + sz(c)] += delta_coeff;
+                        }
+                    }
+                    const std::vector<uint16_t> x_bf16 = to_bf16(x_f32);
+                    DeviceArray<uint16_t> x_dev(x_bf16);
+
+                    dense::gemv(x_dev.get(), m, cols, wb.desc, h.ref_logits.get(), ctx.facts,
+                                ctx.paths, ctx.stream.get());
+                    head::pruned::argmax(x_dev.get(), m, wb.desc, idx, h.ref_out.get(), h.ws(),
+                                         ctx.stream.get(), nullptr, softcap, nullptr);
+                    head::pruned::argmax(x_dev.get(), m, wb.desc, idx, h.got_out.get(), h.ws(),
+                                         ctx.stream.get(), nullptr, softcap, got_probs.get());
+                    ctx.sync();
+
+                    const auto ref_ids = h.ref_out.download();
+                    const auto got_ids = h.got_out.download();
+                    const auto probs = got_probs.download();
+                    const auto all_logits = h.ref_logits.download();
+
+                    for (int mi = 0; mi < m; ++mi) {
+                        SEPPIA_TEST_EQ(got_ids[sz(mi)], ref_ids[sz(mi)]);
+                        const float p = probs[sz(mi)];
+                        SEPPIA_TEST_CHECK(std::isfinite(p) && p >= 0.0f && p <= 1.0f);
+                        std::vector<float> row_logits(all_logits.begin() + sz(mi, rows),
+                                                      all_logits.begin() + sz(mi + 1, rows));
+                        const double p_ref = fp64_max_prob(row_logits, softcap);
+                        if (std::fabs(static_cast<double>(p) - p_ref) > 0.12) {
+                            std::fprintf(
+                                stderr,
+                                "FAIL max_prob: rows=%d mode=%d m=%d softcap=%.1f mi=%d p=%.6f p_ref=%.6f\n",
+                                rows, static_cast<int>(mode), m, softcap, mi, p, p_ref);
+                        }
+                        SEPPIA_TEST_CHECK(std::fabs(static_cast<double>(p) - p_ref) <= 0.12);
+                    }
+                }
+            }
+
+            {
+                std::vector<float> x_mono(sz(3, cols), 0.0f);
+                const std::array<float, 3> boosts{6.0f, 11.0f, 20.0f};
+                for (int mi = 0; mi < 3; ++mi) {
+                    for (int c = 0; c < cols; ++c) {
+                        x_mono[sz(mi, cols) + sz(c)] = boosts[static_cast<std::size_t>(mi)] *
+                                                       w_base[sz(42, cols) + sz(c)];
+                    }
+                }
+                DeviceArray<uint16_t> x_dev(to_bf16(x_mono));
+                head::pruned::argmax(x_dev.get(), 3, wb.desc, idx, h.got_out.get(), h.ws(),
+                                     ctx.stream.get(), nullptr, 30.0f, got_probs.get());
+                ctx.sync();
+                const auto p = got_probs.download();
+                SEPPIA_TEST_CHECK(p[0] < p[1] && p[1] < p[2]);
+            }
+
+            {
+                std::vector<uint16_t> x_edge(sz(3, cols), 0u);
+                x_edge[0] = 0x7FC0u;
+                for (int c = 0; c < cols; ++c) {
+                    x_edge[sz(2, cols) + sz(c)] = f32_to_bf16(14.0f * w_base[sz(101, cols) + sz(c)]);
+                }
+                DeviceArray<uint16_t> x_dev(x_edge);
+                head::pruned::argmax(x_dev.get(), 3, wb.desc, idx, h.got_out.get(), h.ws(),
+                                     ctx.stream.get(), nullptr, 30.0f, got_probs.get());
+                ctx.sync();
+                const auto ids = h.got_out.download();
+                const auto p = got_probs.download();
+                SEPPIA_TEST_EQ(ids[0], -1);
+                SEPPIA_TEST_EQ(p[0], 0.0f);
+                SEPPIA_TEST_NEAR(p[1], 1.0f / static_cast<float>(rows), 1e-6f);
+                SEPPIA_TEST_CHECK(ids[2] >= 0 && std::isfinite(p[2]) && p[2] > 0.5f && p[2] <= 1.0f);
+            }
+
+            for (int gm : {1, 4}) {
+                std::vector<float> x_g(sz(gm, cols), 0.0f);
+                for (int mi = 0; mi < gm; ++mi) {
+                    const int tr = (73 + mi * 211) % rows;
+                    for (int c = 0; c < cols; ++c) {
+                        x_g[sz(mi, cols) + sz(c)] = 12.0f * w_base[sz(tr, cols) + sz(c)];
+                    }
+                }
+                DeviceArray<uint16_t> x_dev(to_bf16(x_g));
+                head::pruned::argmax(x_dev.get(), gm, wb.desc, idx, h.ref_out.get(), h.ws(),
+                                     ctx.stream.get(), nullptr, 30.0f, got_probs.get());
+                ctx.sync();
+                const auto eager_ids = h.ref_out.download();
+                const auto eager_probs = got_probs.download();
+
+                DeviceArray<float> graph_probs(16);
+                cuda::Graph graph;
+                graph.capture(ctx.stream.get(), [&] {
+                    head::pruned::argmax(x_dev.get(), gm, wb.desc, idx, h.got_out.get(), h.ws(),
+                                         ctx.stream.get(), nullptr, 30.0f, graph_probs.get());
+                });
+                graph.instantiate(ctx.stream.get());
+                for (int it = 0; it < 3; ++it) {
+                    graph.launch(ctx.stream.get());
+                    ctx.sync();
+                    const auto g_ids = h.got_out.download();
+                    const auto g_probs = graph_probs.download();
+                    for (int mi = 0; mi < gm; ++mi) {
+                        SEPPIA_TEST_EQ(g_ids[sz(mi)], eager_ids[sz(mi)]);
+                        SEPPIA_TEST_CHECK(g_probs[sz(mi)] == eager_probs[sz(mi)]);
+                    }
+                }
+            }
+        }
+    }
+    std::printf("PASS pruned_argmax max_prob matrix (rows=4093/32773, m=1/2/4/8, mu=-15/0/+15, softcap=0/30, zero/NaN, graph)\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1298,9 +1618,11 @@ int main(int argc, char** argv) {
         run_synthetic_q6k_2048_suite(ctx, fast);
         run_synthetic_all_formats_suite(ctx, fast);
         run_multi_width_suite(ctx);
+        run_unspecialized_width_batch_suite(ctx);
         run_wide_batch_suite(ctx, fast);
         run_wide_non_mult4_and_graph_stress_suite(ctx, fast);
         run_adversarial_nonfinite_suite(ctx);
+        test_pruned_argmax_max_prob_matrix(ctx, fast);
         if (!fast) run_real_inkling_suite(ctx);
     });
 }

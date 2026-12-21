@@ -168,7 +168,7 @@ void Qwen4Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
         in.tokens[i] = tok;
     }
     in.pos[0] = static_cast<int64_t>(position);
-    in.pos[1] = static_cast<int64_t>(position) + state_->rope_pos_delta;
+    in.pos[1] = static_cast<int64_t>(position) + state_->rope_pos_delta[0];
     in.active_rows = m;
     in.active_slots = 1;
     fill_ple_prev_slot0(*state_, *weights_, in.ple_prev);
@@ -281,7 +281,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
     flush_pending_gdn_if_needed(stream_.get());
     set_l2_window_suspended(false);
     if (!solo_draft_policy_.is_configured()) {
-        solo_draft_policy_.configure(weights_->moe_host_layers > 0);
+        const bool has_offloaded =
+            cfg_.memory_plan.has_spilled_experts || weights_->moe_cache.is_degraded() ||
+            (weights_->spill_moe != nullptr && weights_->spill_moe->lent_bytes() > 0);
+        solo_draft_policy_.configure(has_offloaded);
     }
     state_->cur_pos = start_pos;
     if (!state_->host_slot_pos.empty()) state_->host_slot_pos[0] = start_pos;
@@ -428,7 +431,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         StepInDev& in = *state_->step_io.in_host();
         in = {};
         in.pos[0] = static_cast<int64_t>(round_pos);
-        in.pos[1] = static_cast<int64_t>(round_pos) + state_->rope_pos_delta;
+        in.pos[1] = static_cast<int64_t>(round_pos) + state_->rope_pos_delta[0];
         in.cur_gdn_bank = next_bank;
         in.active_rows = active_rows;
         in.active_slots = 1;
@@ -585,6 +588,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
         }
 
         constexpr int k_min_wide_draft_tokens = 15;
+        const int budget_nodes = drafter.max_verify_nodes();
+        const int cascade_cap = (budget_nodes > k_max_decode_m)
+                                    ? std::min(budget_nodes, draft::DraftPolicy::k_cascade_bucket_rows)
+                                    : 0;
         constexpr int k_cascade_bucket = draft::DraftPolicy::k_cascade_bucket_rows;
         const SoloConstraintGate pre_gate = eval_solo_constraint_gate(
             constraint, rem_gen, k_max_decode_m, k_min_wide_draft_tokens, k_cascade_bucket);
@@ -630,9 +637,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
             tree_m = solo_draft_policy_.choose_solo_tree_rows(ema_exp_5, ema_exp_8, greedy_det);
         }
         const bool want_cascade_probe =
-            is_tree && pre_gate.allow_cascade && (use_fast_greedy || use_fast_topk) &&
-            seal_wide_ready && max_wide_rows >= k_cascade_bucket &&
-            rem_ctx >= k_cascade_bucket &&
+            is_tree && cascade_cap >= 12 && pre_gate.allow_cascade &&
+            (use_fast_greedy || use_fast_topk) && seal_wide_ready &&
+            max_wide_rows >= cascade_cap && rem_ctx >= cascade_cap &&
             prop.tree_meta_dev != nullptr && state_->host_tree_meta_pinned != nullptr &&
             high_accept_streak >= 2 && have_prev_tree_meta &&
             prev_tree_meta.depth7_prob >= 0.45f &&
@@ -667,7 +674,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     meta.spine_tokens[pass1_depth], round_pos, pass1_depth,
                     sampler.params.temperature, next_draft_seed(), pass2_toks, pass2_confs,
                     stream_.get());
-                const int max_k2 = std::min({k2, k_cascade_bucket - meta.spine_len,
+                const int max_k2 = std::min({k2, cascade_cap - meta.spine_len,
                                              rem_ctx - meta.spine_len, rem_spec - meta.spine_len});
                 const int total_draft_k = pass1_depth + max_k2;
                 if (max_k2 >= 2 && total_draft_k >= k_max_decode_m) {

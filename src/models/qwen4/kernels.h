@@ -104,9 +104,11 @@ static_assert(std::is_trivially_copyable_v<PleDeviceParams>);
 static_assert(!std::is_polymorphic_v<PleDeviceParams>);
 
 constexpr bool supports_ple_uva_storage(weights::Storage storage) noexcept {
-    return storage == weights::Storage::iq4_nl || storage == weights::Storage::q4_1 ||
-           storage == weights::Storage::q8_0 || storage == weights::Storage::fp8_e4m3 ||
-           storage == weights::Storage::bf16;
+    return storage == weights::Storage::f32 || storage == weights::Storage::f16 ||
+           storage == weights::Storage::bf16 || storage == weights::Storage::fp8_e4m3 ||
+           storage == weights::Storage::q4_0 || storage == weights::Storage::q4_1 ||
+           storage == weights::Storage::q5_0 || storage == weights::Storage::q5_1 ||
+           storage == weights::Storage::q8_0 || storage == weights::Storage::iq4_nl;
 }
 
 void ple_uva_gather_dequant(weights::Storage storage, const void* table_dev,
@@ -120,12 +122,6 @@ void dequant_ple_scalar(const void* src, weights::Storage storage, float scale, 
 void mtp_add_broadcast_bf16(const __nv_bfloat16* h_proj, const __nv_bfloat16* e_proj,
                             __nv_bfloat16* out, int tokens, int hidden, int hc_count,
                             cudaStream_t stream);
-
-void ple_dilated_conv1d_slots(const __nv_bfloat16* x_norm, const __nv_bfloat16* gated_val,
-                              const float* conv_w, float* state_base,
-                              int64_t state_slot_stride_elems, __nv_bfloat16* hc_state,
-                              const kernels::SlotInput* slots_dev, int bucket_slots, int channels,
-                              int conv_k, int dilation, cudaStream_t stream);
 
 void ple_dilated_conv1d_deferred_slots(const __nv_bfloat16* x_norm, const __nv_bfloat16* gated_val,
                                        const float* conv_w, const float* state_base,

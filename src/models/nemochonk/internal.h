@@ -15,12 +15,14 @@
 #include "kernels/head/pruned_unembed.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
+#include "models/common/elastic_vmm.h"
 #include "models/common/graph.h"
 #include "models/common/model.h"
 #include "models/common/pruned_head.h"
-#include "models/common/spill_moe.h"
 #include "models/common/registry.h"
 #include "models/common/sampler.h"
+#include "models/common/spec/policy.h"
+#include "models/common/spill_moe.h"
 #include "models/nemochonk/arch.h"
 #include "models/nemochonk/kernels.h"
 #include "models/nemochonk/vision.h"
@@ -40,6 +42,7 @@
 #include <cuda_bf16.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -98,6 +101,10 @@ enum StepFlags : uint16_t {
     k_step_defer_gdp = 1u << 6,
     k_step_mtp_q4_head = 1u << 7,
     k_step_mtp_early_stop = 1u << 8,
+    k_step_tree_verify = 1u << 9,
+    k_step_record_taps = 1u << 10,
+    k_step_mtp_shortlist_narrow = 1u << 11,
+    k_step_mtp_shortlist_128k = 1u << 12,
 };
 
 constexpr uint8_t pick_dsa_horizon_bucket(int needed_tokens, int max_ctx) noexcept {
@@ -286,14 +293,6 @@ struct LayerWeights {
     LatentMoeWeights moe{};
 };
 
-struct MoeCachePlane {
-    cuda::Heap heap;
-    std::size_t stride_bytes = 0;
-    std::size_t chunk_bytes = 0;
-    int fetch_scratch_slots = 0;
-    int max_slots = 0;
-};
-
 struct Weights {
     ArchConfig arch{};
     cuda::Heap heap;
@@ -301,17 +300,10 @@ struct Weights {
     cuda::PinnedHost embed_pinned;
     EmbedResidency embed_residency = EmbedResidency::vram;
     std::vector<cuda::PinnedHost> moe_pinned;
-    std::vector<MoeCachePlane> moe_cache_planes;
+    model::MoeCacheBank moe_cache;
     std::unique_ptr<SpillMoe> spill_moe;
-    int moe_cache_max_slots = 0;
-    int moe_cache_live_slots = 0;
-    int moe_cache_floor_slots = 0;
-    std::size_t moe_cache_slot_bytes = 0;
     int moe_host_layers = 0;
     std::size_t moe_host_bytes = 0;
-
-    bool set_moe_cache_slots(int target_slots, Stream stream,
-                             cuda::VmmReservoir* reservoir = nullptr);
 
     weights::Dense embed{};
     bool embed_on_host = false;
@@ -410,6 +402,10 @@ struct State {
     cuda::Event ev_pre_moe_ready_;
     cuda::Event ev_prefetch_done_;
 
+    cuda::OwnedStream shared_stream_;
+    cuda::Event ev_shared_start_;
+    cuda::Event ev_shared_done_;
+
     int max_slots = 1;
     int max_kv_pages = 0;
     int mapped_kv_pages = 0;
@@ -473,14 +469,29 @@ struct State {
     __nv_bfloat16* vision_break_emb_dev = nullptr;
     __nv_bfloat16* vision_end_emb_dev = nullptr;
     int32_t* vision_special_tok_dev = nullptr;
-    int prefill_chunk_cap = 0;
+    int prefill_scratch_hwm = 0;
+    std::atomic<int> prefill_chunk_ceiling{0};
 
     cuda::PinnedHost io_pinned;
     int32_t* host_out_token_pinned = nullptr;
     int32_t* host_batch_tokens_pinned = nullptr;
     int32_t* host_special_ids_pinned = nullptr;
     kernels::head::AcceptResult* host_accept_pinned = nullptr;
+    kernels::TreeCommit* host_tree_commit_pinned = nullptr;
+    int32_t* host_tree_emitted_pinned = nullptr;
     uint32_t* host_bitmask_pinned = nullptr;
+
+    cuda::Arena taps_arena;
+    __nv_bfloat16* dev_taps = nullptr;
+    __nv_bfloat16* dev_taps_compact = nullptr;
+    int dev_taps_max_rows = 0;
+    int dev_taps_num_taps = 0;
+    cuda::Arena prefill_taps_arena;
+    __nv_bfloat16* dev_prefill_taps = nullptr;
+    int dev_prefill_taps_cap_rows = 0;
+    kernels::TreeSpec* dev_tree_spec = nullptr;
+    kernels::TreeCommit* dev_tree_commit = nullptr;
+    int32_t* dev_tree_emitted = nullptr;
 
     model::PrunedHead pruned_unembed;
 
@@ -524,7 +535,7 @@ class NemochonkRuntime final : public ModelRuntime {
     std::size_t kv_bytes_for(int ctx_tokens) const noexcept override;
     bool has_vision() const noexcept override { return vision_ != nullptr; }
     image::GridSpec vision_grid() const noexcept override {
-        return vision_grid_spec(weights_->arch.vision);
+        return vision_grid_spec(vision_ != nullptr ? vision_->config() : weights_->arch.vision);
     }
     bool supports_sliced_vision() const noexcept override { return true; }
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
@@ -586,6 +597,16 @@ class NemochonkRuntime final : public ModelRuntime {
     void clear_caches() override;
     KvMemoryStats kv_memory_stats() const noexcept override;
     SpillStats spill_stats() const noexcept override;
+    ElasticCacheState elastic_cache_state() const noexcept override {
+        return weights_ ? model::summarize_elastic_cache_state(weights_->moe_cache,
+                                                               weights_->spill_moe.get())
+                        : ElasticCacheState{};
+    }
+    int effective_prefill_chunk_tokens() const noexcept override {
+        const int base = std::max(1, cfg_.profile.prefill_chunk_tokens);
+        const int ceil = state_ ? state_->prefill_chunk_ceiling.load(std::memory_order_acquire) : 0;
+        return ceil > 0 ? std::min(base, ceil) : base;
+    }
 
     void set_layer_dump_callback(LayerDumpCallback cb) { layer_dump_cb_ = std::move(cb); }
 
@@ -595,6 +616,7 @@ class NemochonkRuntime final : public ModelRuntime {
     const State& state() const noexcept { return *state_; }
     const RuntimeConfig& runtime_cfg() const noexcept { return cfg_; }
     bool graphs_enabled() const noexcept { return graphs_enabled_; }
+    uint64_t step_graph_captures() const noexcept { return step_graph_captures_; }
 
     void flush_pending_gdp_if_needed(Stream s);
     void invalidate_step_graphs() noexcept { step_graphs_.clear(); }
@@ -604,7 +626,9 @@ class NemochonkRuntime final : public ModelRuntime {
                         const __nv_bfloat16* embed_override, const kernels::SlotInput* slots_dev,
                         int bucket_slots, bool is_prefill, bool defer_gdp,
                         const int32_t* block_table, int max_pages, float* logits_out,
-                        __nv_bfloat16* y_final_out, int slot_id = 0);
+                        __nv_bfloat16* y_final_out, int slot_id = 0,
+                        __nv_bfloat16* taps_out = nullptr,
+                        const kernels::TreeSpec* tree_spec_dev = nullptr);
 
     void run_or_replay_step(const StepGraphKey& key, const std::function<void(nn::Ctx&)>& emit);
 
@@ -635,6 +659,8 @@ class NemochonkRuntime final : public ModelRuntime {
     void embed_tokens_to_bf16(nn::Ctx& c, const int32_t* tok_dev,
                               std::span<const int32_t> host_tokens, int rows,
                               nn::Tensor<__nv_bfloat16> out);
+    void ensure_taps_buffers();
+    void ensure_prefill_taps_cap(int rows);
     void emit_transformer_block(nn::Ctx& c, int block_idx, nn::Tensor<float> streams,
                                 nn::Tensor<__nv_bfloat16> x_mixer,
                                 nn::Tensor<__nv_bfloat16> mixer_out,
@@ -648,16 +674,20 @@ class NemochonkRuntime final : public ModelRuntime {
                                 bool pre_loaded_x = false,
                                 const kernels::dense::Q8Scratch* x_q8_buf = nullptr,
                                 const LayerWeights* next_lw = nullptr,
-                                nn::Tensor<__nv_bfloat16> final_y_out = {});
+                                nn::Tensor<__nv_bfloat16> final_y_out = {},
+                                __nv_bfloat16* taps_out = nullptr,
+                                const kernels::TreeSpec* tree_spec_dev = nullptr);
     void run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                        nn::Tensor<__nv_bfloat16> out, int rows, bool is_prefill, bool defer_gdp,
                        const kernels::SlotInput* slots_dev, int bucket_slots, int slot_id,
-                       const kernels::dense::Q8Scratch* x_q8 = nullptr);
+                       const kernels::dense::Q8Scratch* x_q8 = nullptr,
+                       const kernels::TreeSpec* tree_spec_dev = nullptr);
     void run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                        nn::Tensor<__nv_bfloat16> out, int rows, int pos0, const int64_t* pos_dev,
                        bool is_prefill, bool sparse_dsa, const int32_t* block_table, int max_pages,
                        const kernels::SlotInput* slots_dev, int bucket_slots, int slot_id,
-                       const kernels::dense::Q8Scratch* x_q8 = nullptr);
+                       const kernels::dense::Q8Scratch* x_q8 = nullptr,
+                       const kernels::TreeSpec* tree_spec_dev = nullptr);
     void maybe_dump(int block_idx, std::string_view tag, const void* dev_ptr, std::size_t bytes,
                     bool is_f32, Stream s) const;
 
@@ -670,6 +700,9 @@ class NemochonkRuntime final : public ModelRuntime {
     std::unique_ptr<VisionEncoder> vision_;
     draft::Drafter* drafter_ = nullptr;
     MtpDrafter* mtp_drafter_ = nullptr;
+    draft::DraftPolicy solo_draft_policy_{};
+    std::vector<int> tap_slot_;
+    int num_taps_ = 0;
     bool graphs_enabled_ = true;
     std::array<int, 8> verify_widths_{1, 2, 3, 4, 5, 6, 7, 8};
     model::GraphCache<StepGraphKey, std::monostate, k_step_graph_cache_cap> step_graphs_;

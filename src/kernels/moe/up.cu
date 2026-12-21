@@ -78,14 +78,12 @@ void validate_up_args(const uint16_t* x_bf16, int m, const int32_t* idx, const E
         SEPPIA_CHECK(delta_gu == nullptr, "moe::up: nongated MoE does not support gate_up delta");
     }
     const ExpertFormat fmt = expert.w13_format;
-    const bool wide_nvfp4 = (fmt == ExpertFormat::nvfp4) &&
-                            (static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k) <=
-                             static_cast<std::size_t>(k_nvfp4_max_slots));
-    const bool wide_mxfp4 = (fmt == ExpertFormat::mxfp4) &&
-                            (static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k) <=
-                             static_cast<std::size_t>(k_mxfp4_max_slots));
-    const int max_m = wide_nvfp4 ? k_nvfp4_max_decode_m
-                                 : (wide_mxfp4 ? k_mxfp4_max_decode_m : k_max_m);
+    Expert up_ex = expert;
+    up_ex.w2_format = fmt;
+    up_ex.w13_layout = ExpertLayout::row_major;
+    up_ex.w2_layout = ExpertLayout::row_major;
+    const int max_m = std::max(
+        k_max_m, decode_chunk_limit(up_ex, shape, false, false, delta_gu != nullptr, false));
     SEPPIA_CHECK(m >= 1 && m <= max_m, "moe::up: m out of range");
     SEPPIA_CHECK(x_bf16 != nullptr && idx != nullptr && expert.w13 != nullptr &&
                      out_bf16 != nullptr,
@@ -154,9 +152,10 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
         }
     }
     dispatch_expert_format(fmt, [&](auto fmt_tag) {
-        if constexpr (is_fast_expert_format(std::decay_t<decltype(fmt_tag)>::value)) {
+        constexpr ExpertFormat k_f = std::decay_t<decltype(fmt_tag)>::value;
+        if constexpr (is_fast_expert_format(k_f) || k_f == ExpertFormat::nvfp4) {
             SEPPIA_UNREACHABLE();
-        } else if constexpr (kH % expert_block_qk(std::decay_t<decltype(fmt_tag)>::value) == 0) {
+        } else if constexpr (kH % expert_block_qk(k_f) == 0) {
             const auto* w = static_cast<const uint8_t*>(expert.w13);
             dispatch_bool(split, [&](auto split_c) {
                 dispatch_bool(loop, [&](auto loop_c) {
@@ -390,14 +389,7 @@ void up_runtime(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert&
     });
 }
 
-enum class UpPath : std::uint8_t {
-    s8tc,
-    nvfp4_bf16tc,
-    mxfp4_decode,
-    iq_dp4a,
-    fast_tile,
-    runtime,
-};
+}  // namespace
 
 UpPath pick_up_path(const Expert& expert, int m, const Shape& shape, const float2* delta_gu,
                     const Workspace* ws) noexcept {
@@ -418,13 +410,11 @@ UpPath pick_up_path(const Expert& expert, int m, const Shape& shape, const float
     if (detail::supports_iq_dp4a_up_decode(expert, m, shape, delta_gu, ws)) {
         return UpPath::iq_dp4a;
     }
-    if (gated_swiglu && shape.has_fast_tile()) {
+    if (gated_swiglu && expert.w13_format != ExpertFormat::nvfp4 && shape.has_fast_tile()) {
         return UpPath::fast_tile;
     }
     return UpPath::runtime;
 }
-
-}  // namespace
 
 void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
         uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,

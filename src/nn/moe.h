@@ -20,6 +20,22 @@ namespace seppia::nn {
 
 using PrefillMissStage = kernels::PrefillMissStage;
 
+enum class PrefillGemmKind : std::uint8_t {
+    nvfp4,
+    mxfp4_120a,
+    mxfp8_120a,
+    fp8,
+    q8,
+    int8,
+    bf16,
+};
+
+PrefillGemmKind pick_moe_prefill_gemm(weights::ExpertFormat fmt, weights::GateUpLayout layout,
+                                      bool is_gate_up, int tokens,
+                                      const kernels::moe::LaunchPolicy& policy,
+                                      const kernels::moe::Shape& shape,
+                                      bool force_bf16 = false) noexcept;
+
 constexpr kernels::moe::LaunchPolicy moe_policy(const gpu::Facts& facts,
                                                 const gpu::Paths& paths = {}) noexcept {
     return kernels::moe::LaunchPolicy{
@@ -69,6 +85,10 @@ struct MoE {
                 const float* conv_w, float* conv_state, float* out_f32,
                 float* conv_hist_f32 = nullptr, const std::uint8_t* tree_mask = nullptr,
                 const kernels::moe::Workspace& ws = {}) const;
+
+    void decode_chunked(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
+                        const float* wts, float* out_f32,
+                        const kernels::moe::Workspace& ws = {}) const;
 
     bool can_prefill_routed(int tokens, const kernels::moe::cache::Table* cache = nullptr,
                             const PrefillMissStage* prefill_miss_stage = nullptr) const noexcept;

@@ -12,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -19,6 +20,37 @@ namespace seppia::gpu {
 
 inline constexpr std::size_t k_cublas_prewarm_bytes = std::size_t{180} << 20;
 inline constexpr std::size_t k_dense_fp8_repack_reserve_bytes = std::size_t{564} << 20;
+inline constexpr std::size_t k_kv_grow_headroom_bytes = std::size_t{128} << 20;
+inline constexpr int k_kv_grow_steady_tokens = 8192;
+
+constexpr std::size_t kv_grow_overhead_bytes(std::size_t target_kv_bytes,
+                                             std::size_t initial_kv_bytes,
+                                             std::size_t vmm_rounding_bytes) noexcept {
+    if (target_kv_bytes <= initial_kv_bytes) return 0;
+    const std::size_t growth_bytes = target_kv_bytes - initial_kv_bytes;
+    const std::size_t headroom =
+        growth_bytes < k_kv_grow_headroom_bytes ? growth_bytes : k_kv_grow_headroom_bytes;
+    return headroom <= (static_cast<std::size_t>(-1) - vmm_rounding_bytes)
+               ? (headroom + vmm_rounding_bytes)
+               : static_cast<std::size_t>(-1);
+}
+
+constexpr std::size_t max_kv_bytes_for_grow_budget(std::size_t avail_max_bytes,
+                                                   std::size_t initial_kv_bytes,
+                                                   std::size_t vmm_rounding_bytes) noexcept {
+    const std::size_t init_plus_round =
+        initial_kv_bytes <= (static_cast<std::size_t>(-1) - vmm_rounding_bytes)
+            ? (initial_kv_bytes + vmm_rounding_bytes)
+            : static_cast<std::size_t>(-1);
+    if (avail_max_bytes <= init_plus_round) {
+        return avail_max_bytes < initial_kv_bytes ? avail_max_bytes : initial_kv_bytes;
+    }
+    const std::size_t rem = avail_max_bytes - init_plus_round;
+    if (rem >= k_kv_grow_headroom_bytes * 2u) {
+        return avail_max_bytes - k_kv_grow_headroom_bytes - vmm_rounding_bytes;
+    }
+    return initial_kv_bytes + rem / 2u;
+}
 
 enum class ExpertBacking : uint8_t {
     none = 0,
@@ -66,6 +98,7 @@ struct KvFormatFootprint {
     int page_tokens = 0;
     std::size_t bytes_per_page = 0;
     std::size_t fixed_bytes = 0;
+    std::size_t vmm_rounding_bytes = 0;
 };
 
 struct LayerExpertFootprint {
@@ -108,11 +141,14 @@ struct ModelFootprint {
     bool supports_nvme_experts = false;
     bool supports_mmap_experts = false;
     bool supports_cpu_miss_compute = false;
+    bool supports_kv_grow = true;
+    int max_position_embeddings = 0;
 };
 
 struct PlanRequest {
     CtxLimit ctx{};
     int max_batch_slots = 1;
+    bool is_max_batch_explicit = false;
     int max_decode_m = 1;
     kv::Format kv_format = kv::Format::fp8;
     bool is_kv_format_explicit = false;
@@ -159,6 +195,27 @@ struct CardAllocation {
     int expert_slots_total = 0;
 };
 
+struct ResidencySummary {
+    int resident_layers = 0;
+    int total_layers = 0;
+    double resident_ratio = 1.0;
+    bool is_spilled = false;
+};
+
+static_assert(std::is_trivially_copyable_v<ResidencySummary>);
+static_assert(!std::is_polymorphic_v<ResidencySummary>);
+
+struct SpecPlanSummary {
+    bool is_auto = true;
+    draft::Kind kind = draft::Kind::none;
+    int max_verify_nodes = 1;
+    int initial_mtp_depth = 0;
+    weights::DenseFormat drafter_format = weights::DenseFormat::bf16;
+    std::string label;
+};
+
+static_assert(!std::is_polymorphic_v<SpecPlanSummary>);
+
 struct MemoryPlan {
     bool is_feasible = false;
     std::string reject_reason;
@@ -168,6 +225,10 @@ struct MemoryPlan {
     std::size_t dense_fp8_repack_bytes = 0;
     VisionMode vision_mode = VisionMode::off;
     int fitted_ctx_tokens = 0;
+    std::size_t mem_bw_gbps = 0;
+    int resident_layers = 0;
+    int total_layers = 0;
+    double resident_ratio = 1.0;
     std::vector<CardAllocation> cards;
     std::vector<LayerExpertPlan> expert_layers;
     std::size_t expert_ram_bytes = 0;
@@ -181,6 +242,7 @@ struct MemoryPlan {
     int kv_initial_mapped_pages = 0;
     int kv_floor_pages = 0;
     std::size_t kv_elastic_reclaimable_bytes = 0;
+    std::size_t kv_vmm_rounding_bytes = 0;
     int checkpoint_slots = 0;
     int recommended_max_slots = 1;
     std::size_t host_kv_budget_bytes = 0;
@@ -188,10 +250,14 @@ struct MemoryPlan {
     bool has_spilled_experts = false;
     std::string spill_mode_fallback_reason;
     std::array<int, kv::k_format_count> max_startable_ctx_by_fmt{};
+    std::optional<SpecPlanSummary> spec_plan;
 };
 
 DeviceSnapshot snapshot_device(int device_id, int primary_device_id = 0,
                                bool is_blas_prewarmed = false);
+
+ResidencySummary summarize_residency(const MemoryPlan& plan, int total_layers,
+                                     int experts_per_layer = 0) noexcept;
 
 int largest_context(std::size_t avail_bytes, const KvFormatFootprint& kvf,
                     int cap_tokens = 512000) noexcept;

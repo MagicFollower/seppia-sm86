@@ -180,7 +180,11 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
         lw.experts_offloaded && !lw.experts_in_graph_cache && weights.expert_tier != nullptr &&
         lw.expert_tier_index >= 0;
 
-    if (tokens <= kernels::dense::k_max_decode_m && lw.experts.w13 != nullptr) {
+    const int max_decode_rows = kernels::moe::decode_chunk_limit(
+        lw.experts, moe_layer.shape, false, false,
+        moe_layer.lora != nullptr && moe_layer.lora->has_up(),
+        moe_layer.lora != nullptr && moe_layer.lora->has_down());
+    if (tokens <= max_decode_rows && lw.experts.w13 != nullptr) {
         auto logits = c.alloc<float>(tokens, cfg.experts);
         auto idx = c.alloc<int32_t>(tokens, cfg.top_k);
         auto slot_idx = c.alloc<int32_t>(tokens, cfg.top_k);
@@ -279,12 +283,10 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
 
             kernels::moe::Workspace rws{route_ws_raw.data, route_ws_raw.bytes, nullptr, 0};
             kernels::moe::RouteWork work = kernels::moe::bind_route_work(rws, tokens, moe_layer.shape);
-            perf::state().note("pageable_h2d",
-                               "deepseek::run_layer_moe: NVMe wave pair tables use pageable H2D");
-            CUDA_CHECK(cudaMemcpyAsync(work.pair_token, h_pair_tok.data(),
-                                       n_sel * sizeof(int32_t), cudaMemcpyHostToDevice, c.stream));
-            CUDA_CHECK(cudaMemcpyAsync(work.pair_dst, h_pair_dst.data(),
-                                       n_sel * sizeof(int32_t), cudaMemcpyHostToDevice, c.stream));
+            state->stage_nvme_wave_h2d(work.pair_token, h_pair_tok.data(),
+                                       n_sel * sizeof(int32_t), c.stream);
+            state->stage_nvme_wave_h2d(work.pair_dst, h_pair_dst.data(),
+                                       n_sel * sizeof(int32_t), c.stream);
 
             const std::size_t tier_idx = static_cast<std::size_t>(lw.expert_tier_index);
             const int avail_slots = std::max(
@@ -320,13 +322,10 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
                 const int32_t n_tiles = static_cast<int32_t>(wave_tiles.size());
                 SEPPIA_CHECK(n_tiles <= work.max_tiles,
                              "deepseek::run_layer_moe: wave tiles exceed RouteWork capacity");
-                perf::state().note("pageable_h2d",
-                                   "deepseek::run_layer_moe: NVMe wave tiles use pageable H2D");
-                CUDA_CHECK(cudaMemcpyAsync(work.tiles, wave_tiles.data(),
+                state->stage_nvme_wave_h2d(work.tiles, wave_tiles.data(),
                                            wave_tiles.size() * sizeof(kernels::moe::TileDesc),
-                                           cudaMemcpyHostToDevice, c.stream));
-                CUDA_CHECK(cudaMemcpyAsync(work.tiles_n, &n_tiles, sizeof(int32_t),
-                                           cudaMemcpyHostToDevice, c.stream));
+                                           c.stream);
+                state->stage_nvme_wave_h2d(work.tiles_n, &n_tiles, sizeof(int32_t), c.stream);
                 kernels::moe::wgemm_gate_up(lw.experts, x_u16, tokens, work, act_u16, pol,
                                             c.stream);
                 kernels::moe::wgemm_down(lw.experts, act_u16, tokens, work, down_u16, pol,
@@ -753,10 +752,11 @@ std::size_t measure_scratch_bytes(const LoadedWeights& weights, const gpu::Facts
         emit_forward(c, weights, nullptr, empty_edit, facts, paths, args);
         return c.total_bytes();
     };
-    const std::size_t chunk_peak = probe(max_chunk_tokens);
-    const std::size_t dec_max = probe(kernels::dense::k_max_decode_m);
-    const std::size_t dec_one = probe(1);
-    return std::max({chunk_peak, dec_max, dec_one});
+    std::size_t peak = probe(kernels::dense::k_max_decode_m);
+    for (int g : nn::prefill_measure_grid(max_chunk_tokens)) {
+        peak = std::max(peak, probe(g));
+    }
+    return peak;
 }
 
 void run_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState& state,

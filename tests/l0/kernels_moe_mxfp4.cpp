@@ -422,6 +422,226 @@ void test_wgemm_mxfp4_prefill(const GpuContext& ctx) {
     }
 }
 
+void test_wgemm_mxfp4_w4a8_tr96_boundaries(const GpuContext& ctx) {
+    LockGen gen(0x4F4D9601ULL);
+    const int hidden = 256;
+    const int inter = 256;
+    const int experts = 2;
+    const int top_k = 1;
+
+    const auto h_w13 = make_mxfp4_matrix(gen, experts * inter, hidden);
+    const auto h_w2 = make_mxfp4_matrix(gen, experts * hidden, inter);
+    DeviceArray<uint8_t> d_w13(h_w13), d_w2(h_w2);
+
+    weights::Expert ex{};
+    ex.w13 = d_w13.get();
+    ex.w2 = d_w2.get();
+    ex.w13_format = weights::ExpertFormat::mxfp4;
+    ex.w2_format = weights::ExpertFormat::mxfp4;
+    ex.gate_up = weights::GateUpLayout::nongated;
+
+    kmoe::Shape shape{};
+    shape.hidden = hidden;
+    shape.inter = inter;
+    shape.experts = experts;
+    shape.top_k = top_k;
+    shape.act = kmoe::MoeAct::squared_relu_tanh;
+    shape.act_clamp = 16.0f;
+
+    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const bool has_w4a8 =
+        kmoe::wgemm_mxfp4_w4a8_supported(weights::ExpertFormat::mxfp4,
+                                         weights::GateUpLayout::nongated, true, pol, shape) &&
+        kmoe::wgemm_mxfp4_w4a8_supported(weights::ExpertFormat::mxfp4,
+                                         weights::GateUpLayout::nongated, false, pol, shape);
+
+    const int k_n_values[] = {1, 16, 17, 32, 33, 48, 49, 64, 65, 80, 81, 95, 96, 97, 192};
+    for (int n_tok : k_n_values) {
+        const auto h_xf = gen.vec_bf16(static_cast<std::size_t>(n_tok) * hidden, 0.4f);
+        std::vector<uint16_t> h_xb(h_xf.size());
+        for (std::size_t i = 0; i < h_xf.size(); ++i) h_xb[i] = f32_to_bf16(h_xf[i]);
+        std::vector<int32_t> h_idx(static_cast<std::size_t>(n_tok), 0);
+
+        DeviceArray<uint16_t> d_x(h_xb);
+        DeviceArray<int32_t> d_idx(h_idx);
+        DeviceArray<uint8_t> d_rws(kmoe::route_scratch_bytes(n_tok, shape));
+        kmoe::Workspace rws{d_rws.get(), d_rws.bytes(), nullptr, 0};
+        kmoe::RouteWork rw = kmoe::bind_route_work(rws, n_tok, shape);
+        rw.tile_rows = 96;
+        kmoe::route(d_idx.get(), n_tok, rw, ctx.stream.get());
+        ctx.sync();
+
+        int32_t got_tiles = 0;
+        CUDA_CHECK(cudaMemcpy(&got_tiles, rw.tiles_n, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        SEPPIA_TEST_EQ(got_tiles, (n_tok + 95) / 96);
+
+        if (!has_w4a8) continue;
+
+        kmoe::RouteWork rw_ref = kmoe::bind_route_work(rws, n_tok, shape);
+        rw_ref.tile_rows = 32;
+        kmoe::route(d_idx.get(), n_tok, rw_ref, ctx.stream.get());
+        DeviceArray<uint16_t> d_act_ref(static_cast<std::size_t>(n_tok) * inter);
+        DeviceArray<uint16_t> d_dn_ref(static_cast<std::size_t>(n_tok) * hidden);
+        kmoe::wgemm_gate_up(ex, d_x.get(), n_tok, rw_ref, d_act_ref.get(), pol, ctx.stream.get());
+        kmoe::wgemm_down(ex, d_act_ref.get(), n_tok, rw_ref, d_dn_ref.get(), pol, ctx.stream.get());
+
+        DeviceArray<uint8_t> d_xc(static_cast<std::size_t>(n_tok) * hidden);
+        DeviceArray<uint8_t> d_xs(static_cast<std::size_t>(n_tok) * (hidden / 32));
+        DeviceArray<uint8_t> d_ac32(static_cast<std::size_t>(n_tok) * inter);
+        DeviceArray<uint8_t> d_as32(static_cast<std::size_t>(n_tok) * (inter / 32));
+        DeviceArray<uint16_t> d_dn32(static_cast<std::size_t>(n_tok) * hidden);
+        d_dn32.poison(0x3C, ctx.stream.get());
+        kmoe::quantize_mxfp8(d_x.get(), n_tok, hidden, d_xc.get(), d_xs.get(), ctx.stream.get());
+        kmoe::wgemm_gate_up_mxfp4_w4a8_quant(ex, d_xc.get(), d_xs.get(), n_tok, rw_ref,
+                                             d_ac32.get(), d_as32.get(), pol, ctx.stream.get());
+        kmoe::wgemm_down_mxfp4_w4a8(ex, d_ac32.get(), d_as32.get(), n_tok, rw_ref, d_dn32.get(),
+                                    pol, ctx.stream.get());
+        ctx.sync();
+        const auto h_dn_ref = d_dn_ref.download();
+        const auto h_dn32 = d_dn32.download();
+
+        rw.tile_rows = 96;
+        kmoe::route(d_idx.get(), n_tok, rw, ctx.stream.get());
+        DeviceArray<uint8_t> d_ac(static_cast<std::size_t>(n_tok) * inter);
+        DeviceArray<uint8_t> d_as(static_cast<std::size_t>(n_tok) * (inter / 32));
+        DeviceArray<uint16_t> d_dn(static_cast<std::size_t>(n_tok) * hidden);
+        d_dn.poison(0x5A, ctx.stream.get());
+        kmoe::wgemm_gate_up_mxfp4_w4a8_quant(ex, d_xc.get(), d_xs.get(), n_tok, rw, d_ac.get(),
+                                             d_as.get(), pol, ctx.stream.get());
+        kmoe::wgemm_down_mxfp4_w4a8(ex, d_ac.get(), d_as.get(), n_tok, rw, d_dn.get(), pol,
+                                    ctx.stream.get());
+        ctx.sync();
+
+        const auto h_dn96 = d_dn.download();
+        const auto cmp32 = compare_bf16(h_dn96, h_dn32);
+        const auto cmp_bf = compare_bf16(h_dn96, h_dn_ref);
+        if (cmp32.rel_l2 >= 1e-3 || cmp32.cos_sim <= 0.99999 || cmp_bf.rel_l2 >= 8e-2 ||
+            cmp_bf.cos_sim <= 0.995) {
+            std::fprintf(stderr,
+                         "FAIL mxfp4 w4a8 tr96 n=%d vs_tr32(rel=%.6f cos=%.6f) "
+                         "vs_bf16(rel=%.6f cos=%.6f)\n",
+                         n_tok, cmp32.rel_l2, cmp32.cos_sim, cmp_bf.rel_l2, cmp_bf.cos_sim);
+        }
+        SEPPIA_TEST_CHECK(cmp32.rel_l2 < 1e-3);
+        SEPPIA_TEST_CHECK(cmp32.cos_sim > 0.99999);
+        SEPPIA_TEST_CHECK(cmp_bf.rel_l2 < 8e-2);
+        SEPPIA_TEST_CHECK(cmp_bf.cos_sim > 0.995);
+    }
+}
+
+void test_nn_moe_decode_chunked(GpuContext& ctx) {
+    constexpr int k_hidden = 768;
+    constexpr int k_inter = 512;
+    constexpr int k_experts = 32;
+    constexpr int k_top_k = 10;
+    constexpr float k_clamp = 16.0f;
+
+    LockGen gen(20261221ULL);
+    const kmoe::Shape shape{
+        .hidden = k_hidden,
+        .inter = k_inter,
+        .experts = k_experts,
+        .top_k = k_top_k,
+        .softcap_act = false,
+        .swiglu_limit = 0.0f,
+        .act = kmoe::MoeAct::squared_relu_tanh,
+        .act_clamp = k_clamp,
+    };
+
+    const auto w13_q = make_mxfp4_matrix(gen, k_experts * k_inter, k_hidden, false);
+    const auto w2_q = make_mxfp4_matrix(gen, k_experts * k_hidden, k_inter, false);
+    DeviceArray<uint8_t> d_w13(w13_q);
+    DeviceArray<uint8_t> d_w2(w2_q);
+
+    weights::Expert ex{};
+    ex.w13 = d_w13.get();
+    ex.w2 = d_w2.get();
+    ex.w13_format = weights::ExpertFormat::mxfp4;
+    ex.w2_format = weights::ExpertFormat::mxfp4;
+    ex.gate_up = weights::GateUpLayout::nongated;
+
+    SEPPIA_TEST_EQ(kmoe::decode_chunk_limit(ex, shape), 16);
+
+    const nn::MoE moe{
+        .experts = ex,
+        .router_w = nullptr,
+        .router_bias = nullptr,
+        .facts = &ctx.facts,
+        .paths = &ctx.paths,
+        .shape = shape,
+    };
+
+    const int max_rows = 32;
+    const auto h_xf = gen.vec_bf16(static_cast<std::size_t>(max_rows) * k_hidden, 0.5f);
+    std::vector<uint16_t> h_xb(h_xf.size());
+    for (std::size_t i = 0; i < h_xf.size(); ++i) h_xb[i] = f32_to_bf16(h_xf[i]);
+    std::vector<int32_t> h_idx(static_cast<std::size_t>(max_rows) * k_top_k);
+    std::vector<float> h_wts(static_cast<std::size_t>(max_rows) * k_top_k);
+    for (int r = 0; r < max_rows; ++r) {
+        for (int k = 0; k < k_top_k; ++k) {
+            h_idx[static_cast<std::size_t>(r * k_top_k + k)] = (r * 3 + k * 2) % k_experts;
+            h_wts[static_cast<std::size_t>(r * k_top_k + k)] =
+                0.05f + 0.01f * static_cast<float>((r + k) % 7);
+        }
+    }
+    DeviceArray<uint16_t> d_x(h_xb);
+    DeviceArray<int32_t> d_idx(h_idx);
+    DeviceArray<float> d_wts(h_wts);
+
+    std::vector<double> ref_out(static_cast<std::size_t>(max_rows) * k_hidden, 0.0);
+    {
+        nn::Ctx m1 = nn::Ctx::measure();
+        moe.decode(m1, nn::Tensor<const __nv_bfloat16>{nullptr, 1, k_hidden}, nullptr, nullptr,
+                   nullptr, nullptr, nullptr);
+        DeviceArray<uint8_t> d_sc(std::max<std::size_t>(m1.peak_bytes, 256));
+        DeviceArray<float> d_row(k_hidden);
+        for (int r = 0; r < max_rows; ++r) {
+            nn::Ctx c = nn::Ctx::over(d_sc.get(), d_sc.bytes(), ctx.stream.get());
+            moe.decode(
+                c,
+                nn::Tensor<const __nv_bfloat16>{
+                    reinterpret_cast<const __nv_bfloat16*>(d_x.get() +
+                                                           static_cast<std::size_t>(r) * k_hidden),
+                    1, k_hidden},
+                d_idx.get() + static_cast<std::size_t>(r) * k_top_k,
+                d_wts.get() + static_cast<std::size_t>(r) * k_top_k, nullptr, nullptr,
+                d_row.get());
+            ctx.sync();
+            const auto row_host = d_row.download();
+            for (int h = 0; h < k_hidden; ++h) {
+                ref_out[static_cast<std::size_t>(r) * k_hidden + h] =
+                    static_cast<double>(row_host[static_cast<std::size_t>(h)]);
+            }
+        }
+    }
+
+    std::vector<float> got16;
+    for (int rows : {1, 2, 8, 9, 12, 16, 24, 32}) {
+        nn::Ctx meas = nn::Ctx::measure();
+        moe.decode_chunked(meas, nn::Tensor<const __nv_bfloat16>{nullptr, rows, k_hidden},
+                           nullptr, nullptr, nullptr);
+        DeviceArray<uint8_t> d_sc(std::max<std::size_t>(meas.peak_bytes, 256));
+        DeviceArray<float> d_out(static_cast<std::size_t>(rows) * k_hidden);
+        d_out.zero(ctx.stream.get());
+        nn::Ctx c = nn::Ctx::over(d_sc.get(), d_sc.bytes(), ctx.stream.get());
+        moe.decode_chunked(
+            c,
+            nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.get()),
+                                            rows, k_hidden},
+            d_idx.get(), d_wts.get(), d_out.get());
+        ctx.sync();
+        const auto got = d_out.download();
+        const std::vector<double> ref_slice(ref_out.begin(),
+                                            ref_out.begin() + static_cast<std::ptrdiff_t>(got.size()));
+        SEPPIA_TEST_CHECK(rel_l2_err(got, ref_slice) < 1e-4);
+        if (rows == 16) got16 = got;
+        if (rows == 24 || rows == 32) {
+            SEPPIA_TEST_CHECK(
+                std::equal(got16.begin(), got16.end(), got.begin()));
+        }
+    }
+}
+
 void test_unhappy_paths(const GpuContext& ctx) {
     weights::Expert ex{};
     ex.w13 = reinterpret_cast<const void*>(0x1000);
@@ -679,8 +899,14 @@ void test_nn_moe_prefill_dispatch(const GpuContext& ctx) {
     kmoe::combine(d_dn.get(), d_wts.get(), tokens, d_ref.get(), ctx.stream.get(), shape);
     ctx.sync();
 
+    const bool uses_w4a4_120a =
+        kmoe::wgemm_mxfp4_supported(ex.w13_format, ex.gate_up, true, pol, shape) &&
+        kmoe::wgemm_mxfp4_supported(ex.w2_format, weights::GateUpLayout::interleaved, false, pol,
+                                    shape);
+    const double rel_bar = uses_w4a4_120a ? 0.25 : 1.5e-2;
+    const double cos_bar = uses_w4a4_120a ? 0.96 : 0.999;
     const auto m = compare_bf16(d_out.download(), d_ref.download());
-    if (m.rel_l2 >= 1.5e-2 || m.cos_sim <= 0.999) {
+    if (m.rel_l2 >= rel_bar || m.cos_sim <= cos_bar) {
         std::fprintf(stderr, "FAIL nn::MoE::prefill mxfp4 rel=%.5f cos=%.6f peak=%zu\n",
                      m.rel_l2, m.cos_sim, mctx.peak_bytes);
     }
@@ -692,8 +918,8 @@ void test_nn_moe_prefill_dispatch(const GpuContext& ctx) {
             static_cast<std::size_t>(tokens * top_k) * (inter + hidden) * sizeof(uint16_t);
         SEPPIA_TEST_CHECK(mctx.peak_bytes >= base_min + q8_extra);
     }
-    SEPPIA_TEST_CHECK(m.rel_l2 < 1.5e-2);
-    SEPPIA_TEST_CHECK(m.cos_sim > 0.999);
+    SEPPIA_TEST_CHECK(m.rel_l2 < rel_bar);
+    SEPPIA_TEST_CHECK(m.cos_sim > cos_bar);
 }
 
 void test_decode_misses_and_overlap(const GpuContext& ctx) {
@@ -1335,6 +1561,7 @@ int main(int argc, char** argv) {
         test_decode_misses_and_overlap(ctx);
         test_graph_replay_split_u4(ctx);
         test_wgemm_mxfp4_prefill(ctx);
+        test_wgemm_mxfp4_w4a8_tr96_boundaries(ctx);
         const std::vector<int> ms_small = fast ? std::vector<int>{16, 64}
                                                : std::vector<int>{16, 64, 256, 1024};
         run_q8_prefill_case(ctx, 512, 256, 8, 4, weights::GateUpLayout::split, kmoe::MoeAct::swiglu,
@@ -1356,6 +1583,7 @@ int main(int argc, char** argv) {
                                 {64, 1024, 2048}, false);
         }
         test_nn_moe_prefill_dispatch(ctx);
+        test_nn_moe_decode_chunked(ctx);
         test_unhappy_paths(ctx);
     });
 }

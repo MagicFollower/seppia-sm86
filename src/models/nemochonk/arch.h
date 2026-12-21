@@ -59,7 +59,9 @@ inline constexpr int k_idx_compress = 1;
 inline constexpr int k_vocab_size = 262144;
 inline constexpr int k_max_ctx_tokens = 1048576;
 inline constexpr int k_max_decode_m = 8;
-inline constexpr int k_mtp_default_depth = 3;
+inline constexpr int k_mtp_default_depth = 2;
+inline constexpr int k_mtp_narrow_vocab = 65536;
+inline constexpr int k_mtp_wide_vocab = 131072;
 
 inline constexpr int k_vision_layers = 30;
 inline constexpr int k_vision_hidden = 2048;
@@ -412,6 +414,15 @@ constexpr image::GridSpec vision_grid_spec(const VisionConfig& vc = {}) noexcept
     };
 }
 
+inline void validate_vision_config(const VisionConfig& vc) {
+    if (vc.num_layers <= 0 || vc.hidden <= 0 || vc.heads <= 0 || (vc.hidden % vc.heads) != 0 ||
+        vc.head_dim != vc.hidden / vc.heads || vc.ffn_hidden <= 0 || vc.patch_size <= 0 ||
+        vc.spatial_merge <= 0 || vc.max_image_size <= 0 || !std::isfinite(vc.rope_theta) ||
+        vc.rope_theta <= 0.0f || !std::isfinite(vc.norm_eps) || vc.norm_eps <= 0.0f) {
+        throw std::invalid_argument("nemochonk: invalid Pixtral vision config");
+    }
+}
+
 inline void validate_arch_config(const ArchConfig& arch) {
     const ModelConfig& cfg = arch.base;
     if (cfg.hidden <= 0 || (cfg.hidden % 4) != 0) {
@@ -489,11 +500,7 @@ inline void validate_arch_config(const ArchConfig& arch) {
         }
     }
     if (arch.has_vision) {
-        if (arch.vision.patch_size <= 0 || arch.vision.spatial_merge <= 0 ||
-            arch.vision.max_image_size <= 0 || arch.vision.hidden <= 0 ||
-            arch.vision.heads <= 0 || arch.vision.head_dim <= 0) {
-            throw std::invalid_argument("nemochonk: invalid Pixtral vision config");
-        }
+        validate_vision_config(arch.vision);
     }
     (void)checked_mul_bytes(static_cast<std::size_t>(std::max(1, cfg.vocab_size)),
                             static_cast<std::size_t>(cfg.hidden), "vocab*hidden");

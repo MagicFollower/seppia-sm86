@@ -415,7 +415,7 @@ gemv_native_mma_fused_kernel(const uint8_t* __restrict__ w0, const float* __rest
                              float* __restrict__ split_partial, uint32_t* __restrict__ split_done,
                              uint16_t* __restrict__ out_bf16, float* __restrict__ tail_out,
                              int silu_rows, int tail_rows, float pre_scale, float tail_scale,
-                             uint32_t zero_opaque) {
+                             uint32_t zero_opaque, DenseEpilogue epi = {}) {
     static_assert(Warps == 2 || Warps == 4);
     constexpr int k_warps = Warps;
     constexpr int k_threads = k_warps * 32;
@@ -571,7 +571,7 @@ gemv_native_mma_fused_kernel(const uint8_t* __restrict__ w0, const float* __rest
             const float scale = native_row_scale<Fmt>(s0, static_cast<std::size_t>(phys_row));
             const float v = tot0[e] * scale;
             const std::size_t off = static_cast<std::size_t>(pm) * rows + row;
-            if (out_bf16 != nullptr) out_bf16[off] = f32_to_bf16_bits(v);
+            if (out_bf16 != nullptr) store_dense_bf16(out_bf16, off, v, epi);
             else tail_out[off] = round_bf16(v);
         } else if constexpr (Op == NativeMmaOp::silu) {
             (void)s1;
@@ -606,7 +606,7 @@ gemv_native_mma_fused_kernel(const uint8_t* __restrict__ w0, const float* __rest
 template <int Warps>
 void launch_native_mma_gemv_splitk(const weights::Dense& w, const void* x_bf16, int m, int split_k,
                                    float* out_f32, uint16_t* out_bf16, bool use_pdl, bool use_l2,
-                                   Stream stream) {
+                                   Stream stream, DenseEpilogue epi) {
     const Q8ScratchDev scratch = q8_scratch_for_current_device(stream);
     const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16), static_cast<unsigned>(split_k), 1u);
     const auto* xp = static_cast<const __nv_bfloat16*>(x_bf16);
@@ -617,12 +617,13 @@ void launch_native_mma_gemv_splitk(const weights::Dense& w, const void* x_bf16, 
                      static_cast<const uint8_t*>(w.data), static_cast<const float*>(w.scales),
                      static_cast<const uint8_t*>(nullptr), static_cast<const float*>(nullptr),
                      w.row_map, w.rows, w.cols, xp, m, scratch.split_partial, scratch.split_done,
-                     out_bf16, out_f32, 0, 0, 0.0f, 0.0f, 0u);
+                     out_bf16, out_f32, 0, 0, 0.0f, 0.0f, 0u, epi);
     });
 }
 
 void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out_f32,
-              uint16_t* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
+              uint16_t* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+              DenseEpilogue epi = {}) {
     SEPPIA_CHECK(x_bf16 && (out_f32 || out_bf16), "dense::gemv: null argument");
     validate_weight(w, k, true);
     SEPPIA_CHECK(w.format != weights::DenseFormat::exl3,
@@ -636,12 +637,13 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
         const bool use_l2 =
             (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
         detail::s8tc_gemv_q8(w, m, q8.qs, q8.ds, out_bf16, out_f32, facts.sms, use_pdl, use_l2,
-                             stream, q8.split_partial, q8.split_done);
+                             stream, q8.split_partial, q8.split_done, epi);
         return;
     }
     if (w.format == weights::DenseFormat::fp8 && w.layout == weights::DenseLayout::row_major) {
         if (out_bf16 != nullptr) {
-            fp8_a16_bf16(x_bf16, m, w, out_bf16, w.rows, Fp8A16Workspace{}, facts, paths, stream);
+            fp8_a16_bf16(x_bf16, m, w, out_bf16, w.rows, Fp8A16Workspace{}, facts, paths, stream,
+                         epi);
         } else {
             fp8_a16_f32(x_bf16, m, w, out_f32, w.rows, true, 0.0f, Fp8A16Workspace{}, facts, paths,
                         stream);
@@ -657,7 +659,7 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
         const bool use_l2 =
             (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
         detail::launch_dp4a_or_tile_gemv(w, m, x_bf16, out_f32, out_bf16, facts.sms, use_pdl,
-                                         use_l2, stream);
+                                         use_l2, stream, epi);
         return;
     }
     const bool bf16_row_wide = (w.format == weights::DenseFormat::bf16) && (m <= 4) &&
@@ -674,7 +676,7 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
                 const int sk4 = pick_bf16_fused_split_k(w.rows, k, target_sms);
                 if (sk4 > 1) {
                     launch_native_mma_gemv_splitk<4>(w, x_bf16, m, sk4, out_f32, out_bf16, use_pdl,
-                                                     use_l2, stream);
+                                                     use_l2, stream, epi);
                     return;
                 }
             } else {
@@ -685,18 +687,18 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
                         : 0;
                 if (sk2 > sk4 && sk2 > 1) {
                     launch_native_mma_gemv_splitk<2>(w, x_bf16, m, sk2, out_f32, out_bf16, use_pdl,
-                                                     use_l2, stream);
+                                                     use_l2, stream, epi);
                     return;
                 }
                 if (sk4 > 1) {
                     launch_native_mma_gemv_splitk<4>(w, x_bf16, m, sk4, out_f32, out_bf16, use_pdl,
-                                                     use_l2, stream);
+                                                     use_l2, stream, epi);
                     return;
                 }
             }
         }
     }
-    detail::launch_native_gemv(x_bf16, m, k, w, out_f32, out_bf16, facts, paths, stream);
+    detail::launch_native_gemv(x_bf16, m, k, w, out_f32, out_bf16, facts, paths, stream, epi);
 }
 
 }  // namespace
@@ -731,7 +733,7 @@ void launch_native_mma_silu(const weights::Dense& w, const void* x_bf16, int m,
                      static_cast<const uint8_t*>(nullptr), static_cast<const float*>(nullptr),
                      w.row_map, w.rows, w.cols, xp, m, scratch.split_partial, scratch.split_done,
                      out_bf16, tail_out, spec.silu_rows, spec.tail_rows, spec.pre_scale,
-                     spec.tail_scale, 0u);
+                     spec.tail_scale, 0u, DenseEpilogue{});
     });
 }
 
@@ -756,7 +758,7 @@ void launch_native_mma_swiglu(const weights::Dense& w_gate, const weights::Dense
                      static_cast<const float*>(w_up.scales),
                      static_cast<const int32_t*>(nullptr), w_gate.rows, w_gate.cols, xp, m,
                      scratch.split_partial, scratch.split_done, out_bf16,
-                     static_cast<float*>(nullptr), 0, 0, 0.0f, 0.0f, 0u);
+                     static_cast<float*>(nullptr), 0, 0, 0.0f, 0.0f, 0u, DenseEpilogue{});
     });
 }
 
@@ -782,8 +784,7 @@ bool supports_gemv(const weights::Dense& w, int rows) noexcept {
 
 bool supports_native_wide_gemv(const weights::Dense& w, int rows) noexcept {
     return rows > k_max_decode_m && rows <= k_max_batch_decode_m &&
-           (w.format == weights::DenseFormat::bf16 || w.format == weights::DenseFormat::int8 ||
-            w.format == weights::DenseFormat::fp8) &&
+           (w.format == weights::DenseFormat::bf16 || w.format == weights::DenseFormat::int8) &&
            w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
            w.zeros == nullptr && w.group_elems == 0 && w.rows > 0 && w.cols > 0 &&
            (w.cols & 255) == 0 &&
@@ -796,34 +797,6 @@ void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
     run_gemv(x_bf16, m, k, w, out, nullptr, facts, paths, stream);
 }
 
-bool gemv_bf16_add(const void* x_bf16, int m, int k, const weights::Dense& w, void* residual_bf16,
-                   void* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths,
-                   Stream stream) {
-    if (m != 1 || x_bf16 == nullptr || residual_bf16 == nullptr || out_bf16 == nullptr ||
-        w.cols != k) {
-        return false;
-    }
-    if (is_iq_ext_format(w.format) && !is_fast_iq_dp4a_format(w.format)) {
-        if (!iq_ext_dp4a_eligible(w, m) || residual_bf16 == nullptr || out_bf16 == nullptr) {
-            return false;
-        }
-        prepare_q8_1(x_bf16, m, k, false, stream, 2);
-        const Q8Scratch q8 = q8_1_scratch(2);
-        launch_iq_ext_gemv_add_prepared(w, m, q8.qs, q8.ds,
-                                        static_cast<const uint16_t*>(residual_bf16),
-                                        static_cast<uint16_t*>(out_bf16), stream);
-        return true;
-    }
-    if (w.format == weights::DenseFormat::exl3 ||
-        w.layout == weights::DenseLayout::s8tc_16x32 || is_native_format(w.format)) {
-        return false;
-    }
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
-    return detail::launch_dp4a_gemv_add_m1(w, x_bf16, static_cast<uint16_t*>(residual_bf16),
-                                          static_cast<uint16_t*>(out_bf16), facts.sms, use_pdl,
-                                          use_l2, stream);
-}
 
 bool gemv_bf16_add_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w,
                             void* residual_bf16, void* out_bf16, const gpu::Facts& facts,
@@ -855,8 +828,9 @@ bool gemv_bf16_add_prepared(const void* x_bf16, int m, int cols, const weights::
 }
 
 void gemv_bf16(const void* x_bf16, int m, int k, const weights::Dense& w, void* out_bf16,
-               const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
-    run_gemv(x_bf16, m, k, w, nullptr, static_cast<uint16_t*>(out_bf16), facts, paths, stream);
+               const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+               DenseEpilogue epi) {
+    run_gemv(x_bf16, m, k, w, nullptr, static_cast<uint16_t*>(out_bf16), facts, paths, stream, epi);
 }
 
 void gemv_bf16_wide(const void* x_bf16, int m, int cols, const weights::Dense& w, void* out_bf16,
@@ -866,10 +840,6 @@ void gemv_bf16_wide(const void* x_bf16, int m, int cols, const weights::Dense& w
                      supports_native_wide_gemv(w, std::max(m, k_max_decode_m + 1)),
                  "dense::gemv_bf16_wide: invalid arguments");
     validate_weight(w, cols, false);
-    if (w.format == weights::DenseFormat::fp8) {
-        fp8_a16_bf16(x_bf16, m, w, out_bf16, w.rows, Fp8A16Workspace{}, facts, paths, stream);
-        return;
-    }
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
     dispatch_native_mma_wide<NativeMmaOp::gemv>(w, x_bf16, m, static_cast<uint16_t*>(out_bf16),

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/blas/blas.h"
+#include "kernels/dense/dense.h"
 #include "nn/ctx.h"
 #include "nn/norm.h"
 #include "nn/tensor.h"
@@ -18,6 +19,23 @@
 namespace seppia::nn {
 
 enum class QuantActKind : uint8_t { none = 0, mxfp8, fp8, int8, q8_small, q8_tc };
+
+enum class LinearPath : uint8_t {
+    bf16_row1,
+    mxfp8_lt,
+    nvfp4_lt,
+    block_gemm_120a,
+    mx_mma,
+    fp8_a16,
+    gemv,
+    native_fp8,
+    native_wide,
+    q8_tc,
+    fp8_dequant,
+    w8a8,
+    small_gemm_q8,
+    bf16_dequant,
+};
 
 struct QuantAct {
     QuantActKind kind = QuantActKind::none;
@@ -39,6 +57,11 @@ struct QuantAct {
 };
 static_assert(std::is_trivially_copyable_v<QuantAct>);
 static_assert(!std::is_polymorphic_v<QuantAct>);
+
+LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts& facts,
+                            const gpu::Paths& paths, bool x_aligned16 = true,
+                            const QuantAct* prefill_act = nullptr,
+                            bool allow_block_scaled_lt = true) noexcept;
 
 QuantActKind preferred_quant_act_kind(const weights::Dense& w, int rows, const gpu::Facts& facts,
                                       const gpu::Paths& paths) noexcept;
@@ -77,6 +100,9 @@ struct Linear {
     }
     void forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> y,
                  const QuantAct* prefill_act = nullptr) const;
+    void forward_with_epilogue(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> y,
+                               kernels::dense::DenseEpilogue epi,
+                               const QuantAct* prefill_act = nullptr) const;
 
     Tensor<__nv_bfloat16> operator()(Ctx& c, const RmsNorm<__nv_bfloat16>& norm,
                                      Tensor<const __nv_bfloat16> x) const {

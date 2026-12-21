@@ -112,7 +112,10 @@ struct Settings {
     std::optional<std::filesystem::path> suffix_corpus_path;
     int max_tokens = 7;
     bool max_tokens_explicit = false;
+    int max_verify_nodes = 0;
+    int initial_mtp_depth = 0;
     weights::DenseFormat weight_format = weights::DenseFormat::bf16;
+    bool weight_format_explicit = false;
     std::optional<bool> host_codebooks;
     std::optional<weights::DenseFormat> codebook_format;
     bool has_dflash2_suffix = true;
@@ -205,6 +208,7 @@ class Drafter {
         return false;
     }
     virtual int max_tokens() const noexcept = 0;
+    virtual int max_verify_nodes() const noexcept { return max_tokens() + 1; }
     virtual uint64_t fingerprint_hash() const noexcept = 0;
     virtual Proposal proposal_buffers() const noexcept = 0;
 
@@ -214,6 +218,7 @@ class Drafter {
     virtual bool supports_tree_mode() const noexcept { return false; }
     virtual void set_tree_mode(bool /*enabled*/, float /*tree_temp*/, float /*depth_decay*/,
                                int /*max_width*/) noexcept {}
+    virtual void set_max_verify_nodes(int /*max_nodes*/) noexcept {}
     virtual void set_suffix_hint(int /*match_len*/,
                                  std::span<const int32_t> /*tokens*/) noexcept {}
     virtual bool supports_device_overlap() const noexcept { return false; }
@@ -304,6 +309,11 @@ class Drafter {
         } else {
             for (int32_t& c : out_counts) c = 0;
         }
+    }
+    virtual int extend_slot_suffix(int32_t /*slot_id*/, std::span<const int32_t> /*neural_draft*/,
+                                   std::span<int32_t> /*out_extra*/,
+                                   std::span<float> /*out_confs*/) const noexcept {
+        return 0;
     }
 
     virtual void save_checkpoint(Stream stream) = 0;

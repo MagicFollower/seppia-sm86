@@ -1,3 +1,4 @@
+#include "core/math.h"
 #include "seppia/gpu.h"
 
 #include <algorithm>
@@ -25,7 +26,7 @@ constexpr bool supports_l2_persist(const Facts& facts) noexcept {
            facts.persisting_l2_max_bytes >= k_min_l2_persist_max_bytes;
 }
 constexpr int moe_down_tiles(const ModelConfig& model) noexcept {
-    return model.hidden / 16;
+    return model.hidden > 0 ? math::ceil_div(model.hidden, 16) : 0;
 }
 
 constexpr std::size_t slide_bias_1024_bytes(const ModelConfig& model) noexcept {
@@ -75,7 +76,7 @@ Paths default_paths(const Facts& facts, const ModelConfig& model) noexcept {
     paths.moe_mma = facts.has_block_scaled_mma ? MoeMmaPath::block_scaled_120a
                                                : MoeMmaPath::bf16_dequant;
     paths.prefill_gemm =
-        (facts.cc() == 89) ? PrefillGemmPath::pinned_algo : PrefillGemmPath::heuristic;
+        prefers_pinned_prefill_gemm(facts) ? PrefillGemmPath::pinned_algo : PrefillGemmPath::heuristic;
     paths.sliding_prefill = (facts.l2_bytes >= slide_bias_1024_bytes(model))
                                 ? SlidingPrefillPath::split_1024_l2
                                 : SlidingPrefillPath::whole_chunk;
@@ -149,7 +150,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                 (facts.l2_bytes == 0 || facts.l2_bytes >= slide_bias_1024_bytes(model))
                     ? SlidingPrefillPath::split_1024_l2
                     : SlidingPrefillPath::whole_chunk;
-            p.ctx = CtxLimit{CtxMode::fixed, 262144};
+            p.ctx = CtxLimit{CtxMode::auto_fit, 262144};
             p.prefill_chunk_tokens = 8192;
             p.drafter = draft::Kind::dspark;
             p.is_embed_host = false;
@@ -161,7 +162,8 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                 p.precision.dense =
                     facts.has_fp8 ? weights::DenseFormat::fp8 : weights::DenseFormat::bf16;
                 p.precision.kv = facts.has_fp8 ? kv::Format::fp8 : kv::Format::int8;
-                p.ctx = CtxLimit{CtxMode::fixed, 65536};
+                p.ctx = CtxLimit{CtxMode::auto_fit,
+                                 facts.vram_bytes >= 64 * k_gib ? 524288 : 262144};
                 p.prefill_chunk_tokens = (facts.cc() >= 120)
                                              ? 8192
                                              : (facts.vram_bytes >= 48 * k_gib ? 4096 : 2048);
@@ -280,6 +282,9 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides, cons
     }
     if (overrides.exl3_dense) {
         p.precision.exl3_dense = *overrides.exl3_dense;
+    }
+    if (overrides.draft) {
+        p.precision.draft = *overrides.draft;
     }
     if (overrides.ctx) {
         if (overrides.ctx->tokens < k_min_ctx_tokens) {

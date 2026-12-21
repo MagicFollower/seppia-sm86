@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/common/expert_types.h"
+#include "kernels/common/format_predicates.h"
 #include "seppia/model_config.h"
 #include "seppia/weights.h"
 
@@ -14,12 +15,7 @@
 
 namespace seppia::kernels::moe {
 
-inline constexpr int k_max_decode_m = 8;
-inline constexpr int k_mxfp4_max_decode_m = 16;
-inline constexpr int k_mxfp4_max_slots = 160;
 inline constexpr int k_max_batch_decode_m = 32;
-inline constexpr int k_tile_rows_decode = 16;
-inline constexpr int k_down_tiles = 2304 / k_tile_rows_decode;
 inline constexpr std::size_t k_workspace_align_bytes = 256;
 
 using TileSpec = MoeTileSpec;
@@ -114,10 +110,6 @@ struct ExpertLora {
 static_assert(std::is_trivially_copyable_v<LoraProj>);
 static_assert(std::is_trivially_copyable_v<ExpertLora>);
 
-constexpr int down_tiles(int hidden = 2304) noexcept {
-    return hidden > 0 ? math::ceil_div(hidden, k_tile_rows_decode) : 0;
-}
-
 constexpr int tile_rows(int tokens) noexcept { return tokens <= 512 ? 32 : 128; }
 
 constexpr int max_tiles(int tokens, const Shape& shape = {}) noexcept {
@@ -127,8 +119,10 @@ constexpr int max_tiles(int tokens, const Shape& shape = {}) noexcept {
 
 constexpr int tiles_capacity(int max_prefill_tokens, const Shape& shape = {}) noexcept {
     if (max_prefill_tokens <= 0) return 0;
-    const int small = max_tiles(max_prefill_tokens < 512 ? max_prefill_tokens : 512, shape);
-    const int full = max_tiles(max_prefill_tokens, shape);
+    const int small_tok = max_prefill_tokens < 512 ? max_prefill_tokens : 512;
+    const int small = math::ceil_div(small_tok * shape.top_k, 32) + shape.experts;
+    const int full_tr = max_prefill_tokens <= 512 ? 32 : 96;
+    const int full = math::ceil_div(max_prefill_tokens * shape.top_k, full_tr) + shape.experts;
     return small > full ? small : full;
 }
 
@@ -155,7 +149,6 @@ constexpr std::size_t decode_split_u_bytes(int hidden) noexcept {
                           k_workspace_align_bytes);
 }
 
-inline constexpr int k_s8tc_max_decode_m = 64;
 inline constexpr std::size_t k_s8tc_wl_bytes = 12288u;
 
 struct SharedExpert {
@@ -273,10 +266,34 @@ inline RouteWork bind_route_work(const Workspace& ws, int max_prefill_tokens,
     return w;
 }
 
+enum class UpPath : std::uint8_t {
+    s8tc,
+    nvfp4_bf16tc,
+    mxfp4_decode,
+    iq_dp4a,
+    fast_tile,
+    runtime,
+};
+
+UpPath pick_up_path(const Expert& expert, int m, const Shape& shape, const float2* delta_gu,
+                    const Workspace* ws) noexcept;
+
 void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
         uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,
         const Shape& shape = {}, const float2* delta_gu = nullptr,
         const Workspace* ws = nullptr);
+
+enum class DownPath : std::uint8_t {
+    s8tc,
+    nvfp4_bf16tc,
+    mxfp4_decode,
+    iq_dp4a,
+    fast_tile,
+    runtime,
+};
+
+DownPath pick_down_path(const Expert& expert, int m, const Shape& shape, const float* conv_w,
+                        const Workspace& ws) noexcept;
 
 bool supports_fused_s8tc_decode(const Expert& expert, int m, const Shape& shape) noexcept;
 
@@ -319,7 +336,8 @@ void repack_s8tc_inplace(void* data, int experts, int rows, int cols, ExpertForm
 void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* idx, float* wts,
           int32_t* counts, cudaStream_t stream, const Shape& shape = {},
           RouterScore score = RouterScore::sigmoid, float routed_scaling_factor = 1.0f,
-          const float* bias_alt_f32 = nullptr, const uint8_t* alt_bias_mask = nullptr);
+          const float* bias_alt_f32 = nullptr, const uint8_t* alt_bias_mask = nullptr,
+          const int32_t* active_rows_dev = nullptr);
 
 void route(const int32_t* idx, int tokens, const RouteWork& work, cudaStream_t stream);
 
@@ -445,8 +463,6 @@ void lora_down_prefill(const uint16_t* act_bf16, int tokens, const int32_t* idx,
                        const RouteWork& work, const ExpertLora& lora, uint16_t* out_bf16,
                        int32_t* slot_to_pos, float* z_buf, float* z_sum, const Shape& shape,
                        cudaStream_t stream);
-
-inline constexpr int k_exl3_moe_max_m = 16;
 
 bool exl3_supports_v2(const Expert& expert, int m, const Shape& shape) noexcept;
 
