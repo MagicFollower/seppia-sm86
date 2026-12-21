@@ -28,7 +28,7 @@ Seppia `v0.8.2` 的 `sm_86` 分支，额外支持 **Qwen3.8-27B dense**（GGUF a
 
 ## 速度测试
 
-### Qwen3.8-27B 多量化格式编程纯生成汇总
+### Qwen3.8-27B 多量化格式代码任务测速
 
 统一口径：`bench --suite code --limit 1 --runs 1 --tokens 512 --quant kv=seal4 --prefill-chunk 2048 --embed-host on --vram-reserve 512mb --no-vision --effort low --temperature 0`；`ctx` 见表内，MTP 为 `--drafter mtp --draft-tokens 7`，DFlash2 为 `--drafter dflash2 --drafter-path <DFlash2-BF16> --draft-tokens 7`；括号内为 `tok/verify`。预填充列取无草稿模式的 c2048 实测值，MTP / DFlash2 模式略低约 1–5%。
 
