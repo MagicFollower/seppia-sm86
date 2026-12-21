@@ -38,13 +38,13 @@ Seppia `v0.8.2` 的 `sm_86` 分支，额外支持 **Qwen3.8-27B dense**（GGUF a
 | Qwen3.8-27B | `Q4_K_M` | 8192 | 37.7 | 68.1 (3.36) | 83.0 (4.29) | 2209.1 | 8K 下三模式均可运行 |
 | Qwen3.8-27B | `IQ4_XS` | 65536 | 42.6 | 79.5 (3.12) | 100.9 (4.19) | 2344.9 | 全档最快 |
 | Qwen3.8-27B（Swift-1.5） | `IQ3_S` | 65536 | 49.5 | 60.5 (3.12) | 71.8 (4.41) | 2336.1 |  |
-| Qwen3.8-27B（Swift-1.5） | `IQ3_XXS` | 65536 | 53.8 | 59.7 (3.30) | 64.1 (4.29) | 2335.2 |  |
+| Qwen3.8-27B（Swift-1.5） | `IQ3_XXS` | 65536 | 53.4 | 62.6 (3.32) | 70.9 (4.48) | 2341.4 |  |
 | Ternary-Bonsai-2.5 | `PQ2_0` | 65536 | 66.3 | 69.7 (2.57) | 跳过 | 1597.6 | 关闭 suffix 纯 MTP k7：79.8 (2.81) |
 | Ternary-Bonsai-2.5 | `PTQ1_0` | 65536 | 55.4 | 58.5 (2.70) | 跳过 | 1604.8 | 默认 drafts≤5 + 窄 suffix；关闭 suffix：58.6 (2.81) |
 | Ternary-Bonsai-2.5 | `Q2_0` | 65536 | 65.7 | 69.9 (2.57) | 跳过 | 2220.9 | 关闭 suffix 纯 MTP k7：79.8 (2.81) |
 
 - **预填充口径**：`validate --prompts prompts-ctx-sweep-8k.json --gen-tokens 1 --effort off --quant kv=seal4 --prefill-chunk 2048 --embed-host on --no-vision --vram-reserve 512mb`，`ctx` 与表内一致，提示词 8,087 token；预填充速度 = `prompt_tokens / prefill_s`。
-- **修复效果**：修复前 `PQ2_0` MTP 为 41.4 tok/s（1.00 tok/verify，输出乱码），修复后恢复默认 69.7，关闭 suffix 可达 79.8；`PTQ1_0` 从 52.4 提升至默认 58.5。
+- **修复效果**：修复前 `PQ2_0` MTP 为 41.4 tok/s（1.00 tok/verify，输出乱码），修复后恢复默认 69.7，关闭 suffix 可达 79.8；`PTQ1_0` 从 52.4 提升至默认 58.5；`IQ3_XXS` 补齐 `m>=2` int8 MMA 校验路径后，MTP 59.7→62.6，DFlash2 64.1→70.9。
 - 表内为 512 token 纯生成；智能体场景的代码复用另测，速度通常低于纯生成，不混入本表。
 - 原始日志位于 `build/v081-sm86/`：生成 `q38quant-*`、预填充 `prefill64-*` / `prefill-q4km-ctx8k-*`。
 
