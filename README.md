@@ -1,6 +1,6 @@
 # seppia-sm86
 
-Seppia `v0.8.2` 的 `sm_86` 分支，面向 RTX 3080 20G，同一二进制支持 **Qwen3.8-27B dense**（GGUF arch `qwen35`，注册为 `qwen38`）与 **Qwen4-35B-A3B MoE**。`dense` 分支已冻结为历史参考。
+Seppia的 `sm_86` 分支，面向 RTX 3080 20G，同一二进制支持 **Qwen3.8-27B dense**（GGUF arch `qwen35`，注册为 `qwen38`）与 **Qwen4-35B-A3B MoE**。`dense` 分支已冻结为历史参考。
 
 | 项目 | 说明 |
 | --- | --- |
